@@ -1,4 +1,4 @@
-use gpui::{Context, Render, Window, div, prelude::*, px, rgb};
+use gpui::{Context, Render, Window, div, prelude::*, rgb};
 
 use crate::{geometry, simulation::GearTeeth};
 
@@ -21,7 +21,7 @@ impl Render for SimulatorView {
             .flex_col()
             .gap_3()
             .bg(rgb(0x1f2937))
-            .size(px(600.0))
+            .size_full()
             .justify_center()
             .items_center()
             .text_color(rgb(0xffffff))
