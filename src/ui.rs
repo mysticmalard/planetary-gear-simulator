@@ -1,11 +1,12 @@
 use gpui::{
-    Context, PathBuilder, Pixels, Point, Render, Rgba, Window, canvas, div, point, prelude::*, px,
-    rgb,
+    AppContext as _, Context, Entity, PathBuilder, Pixels, Point, Render, Rgba, Subscription,
+    Window, canvas, div, point, prelude::*, px, rgb,
 };
+use wgpui_components::slider::{Slider, SliderEvent, SliderState, SliderValue};
 
 use crate::{
     geometry::{self, Point2},
-    simulation::GearTeeth,
+    simulation::{GearPart, GearTeeth, SolveFor},
 };
 
 const SCENE_WIDTH: f32 = 620.0;
@@ -13,13 +14,120 @@ const SCENE_HEIGHT: f32 = 520.0;
 const RING_MARGIN: f32 = 20.0;
 const MARK_RADIUS: f32 = 2.0;
 
-#[derive(Default)]
 pub(crate) struct SimulatorView {
     gears: GearTeeth,
+    solve_for: SolveFor,
+    sun_slider: Entity<SliderState>,
+    planet_slider: Entity<SliderState>,
+    ring_slider: Entity<SliderState>,
+    subscriptions: Vec<Subscription>,
+}
+
+impl SimulatorView {
+    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+        let gears = GearTeeth::default();
+        Self {
+            gears,
+            solve_for: SolveFor::default(),
+            sun_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(4.0)
+                    .max(50.0)
+                    .step(1.0)
+                    .default_value(f32::from(gears.sun))
+            }),
+            planet_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(4.0)
+                    .max(50.0)
+                    .step(1.0)
+                    .default_value(f32::from(gears.planet))
+            }),
+            ring_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(12.0)
+                    .max(150.0)
+                    .step(1.0)
+                    .default_value(f32::from(gears.ring))
+            }),
+            subscriptions: Vec::new(),
+        }
+    }
+
+    fn subscribe_to_sliders(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.subscriptions.is_empty() {
+            return;
+        }
+
+        let sun_slider = self.sun_slider.clone();
+        self.subscriptions.push(cx.subscribe_in(
+            &sun_slider,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                    view.update_tooth_count(GearPart::Sun, *value, window, cx);
+                }
+            },
+        ));
+
+        let planet_slider = self.planet_slider.clone();
+        self.subscriptions.push(cx.subscribe_in(
+            &planet_slider,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                    view.update_tooth_count(GearPart::Planet, *value, window, cx);
+                }
+            },
+        ));
+
+        let ring_slider = self.ring_slider.clone();
+        self.subscriptions.push(cx.subscribe_in(
+            &ring_slider,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                    view.update_tooth_count(GearPart::Ring, *value, window, cx);
+                }
+            },
+        ));
+    }
+
+    fn update_tooth_count(
+        &mut self,
+        gear: GearPart,
+        value: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.gears
+            .set_tooth_count(self.solve_for, gear, value.round() as u16);
+        self.sync_slider_values(window, cx);
+        cx.notify();
+    }
+
+    fn set_solve_for(&mut self, solve_for: SolveFor, window: &mut Window, cx: &mut Context<Self>) {
+        self.solve_for = solve_for;
+        self.sync_slider_values(window, cx);
+        cx.notify();
+    }
+
+    fn sync_slider_values(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for (slider, value) in [
+            (&self.sun_slider, self.gears.sun),
+            (&self.planet_slider, self.gears.planet),
+            (&self.ring_slider, self.gears.ring),
+        ] {
+            slider.update(cx, |state, cx| {
+                state.set_value(f32::from(value), window, cx);
+            });
+        }
+    }
 }
 
 impl Render for SimulatorView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.subscribe_to_sliders(window, cx);
         let gears = self.gears;
         let sun_outline = geometry::external_gear_outline(gears.sun);
         let planet_outline = geometry::external_gear_outline(gears.planet);
@@ -33,16 +141,61 @@ impl Render for SimulatorView {
             gears.sun, gears.planet, gears.ring, gears.num_planets
         );
 
-        div()
+        let controls = div()
             .flex()
             .flex_col()
-            .gap_3()
-            .bg(rgb(0x1f2937))
-            .size_full()
+            .gap_4()
+            .w(px(270.0))
+            .flex_shrink_0()
+            .child(div().text_xl().child("Planetary Gear Simulator"))
+            .child(div().text_sm().child("Solve for"))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(solve_mode_button("Sun", SolveFor::Sun, self.solve_for, cx))
+                    .child(solve_mode_button(
+                        "Planet",
+                        SolveFor::Planet,
+                        self.solve_for,
+                        cx,
+                    ))
+                    .child(solve_mode_button(
+                        "Ring",
+                        SolveFor::Ring,
+                        self.solve_for,
+                        cx,
+                    )),
+            )
+            .child(tooth_slider(
+                "Sun teeth",
+                gears.sun,
+                &self.sun_slider,
+                self.solve_for == SolveFor::Sun,
+                rgb(0x44dddd),
+            ))
+            .child(tooth_slider(
+                "Planet teeth",
+                gears.planet,
+                &self.planet_slider,
+                self.solve_for == SolveFor::Planet,
+                rgb(0xff00ff),
+            ))
+            .child(tooth_slider(
+                "Ring teeth",
+                gears.ring,
+                &self.ring_slider,
+                self.solve_for == SolveFor::Ring,
+                rgb(0x88ff88),
+            ))
+            .child(div().text_sm().child(gear_summary));
+
+        let scene = div()
+            .flex()
+            .flex_col()
+            .flex_1()
             .justify_center()
             .items_center()
-            .text_color(rgb(0xffffff))
-            .child(div().text_xl().child("Planetary Gear Simulator"))
             .child(
                 canvas(
                     |_bounds, _window, _cx| {},
@@ -103,9 +256,71 @@ impl Render for SimulatorView {
                 )
                 .w(px(SCENE_WIDTH))
                 .h(px(SCENE_HEIGHT)),
-            )
-            .child(div().child(gear_summary))
+            );
+
+        div()
+            .flex()
+            .flex_row()
+            .gap_6()
+            .p_6()
+            .bg(rgb(0x1f2937))
+            .size_full()
+            .items_center()
+            .text_color(rgb(0xffffff))
+            .child(controls)
+            .child(scene)
     }
+}
+
+fn solve_mode_button(
+    label: &'static str,
+    mode: SolveFor,
+    selected: SolveFor,
+    cx: &mut Context<SimulatorView>,
+) -> impl IntoElement {
+    div()
+        .id(label)
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(if mode == selected {
+            rgb(0x2563eb)
+        } else {
+            rgb(0x374151)
+        })
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.set_solve_for(mode, window, cx);
+        }))
+        .child(label)
+}
+
+fn tooth_slider(
+    label: &'static str,
+    value: u16,
+    slider: &Entity<SliderState>,
+    disabled: bool,
+    color: Rgba,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .child(label)
+                .child(value.to_string()),
+        )
+        .child(
+            Slider::new(slider)
+                .w_full()
+                .h(px(28.0))
+                .bg(color)
+                .text_color(rgb(0xffffff))
+                .disabled(disabled),
+        )
 }
 
 fn paint_ring(

@@ -8,4 +8,4 @@ windows = "=0.62.0"
 
 [dependencies]
 gpui = { package = "gpui-ce", git = "https://github.com/Far-Beyond-Pulsar/WGPUI", rev = "151672328367d9cf7bffef122e4471cc0016e9f6" }
-ui = { git = "https://github.com/Far-Beyond-Pulsar/WGPUI-Component", rev = "f13dc8696c1d14b5b0f66f0ac18edbce8b90903d" }
+wgpui_components = { package = "ui", git = "https://github.com/Far-Beyond-Pulsar/WGPUI-Component", rev = "f13dc8696c1d14b5b0f66f0ac18edbce8b90903d" }
