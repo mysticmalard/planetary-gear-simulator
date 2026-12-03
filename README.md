@@ -17,4 +17,4 @@ cargo run
 
 The current view is a scaffold; the interactive controls and animated gear drawing have not been ported yet.
 
-WGPUI is pinned to the revision currently referenced by the WGPUI-Component workspace. The component crate is not yet a dependency: its current dependency graph conflicts with WGPUI's ICU version requirements. Also, the current WGPUI revision does not compile on this Windows toolchain because `wgpu-hal` and `gpu-allocator` resolve incompatible Windows API crate versions. Both upstream compatibility issues need resolution before the full app can build with these dependencies.
+WGPUI and WGPUI-Component are pinned to compatible repository revisions. On Windows, `cargo check` currently fails inside `wgpu-hal`: it uses Windows API crate 0.62, while its `gpu-allocator` dependency uses 0.57. A direct Windows 0.62 dependency in this app does not unify those transitive versions, so the framework dependency needs an upstream fix or a compatible WGPU revision before the app can build.
