@@ -192,7 +192,7 @@ impl GearTeeth {
         let orbit_radius = crate::geometry::pitch_radius(self.sun + self.planet);
         let count = self.num_planets.max(1);
         let sun_angle_deg = sun_angle_rad.to_degrees();
-        let ring_angle_deg = ring_angle_rad.to_degrees();
+        let ring_angle_deg = ring_angle_rad.to_degrees() + self.ring_phase_offset_degrees();
         let carrier_angle_deg = carrier_angle_rad.to_degrees();
 
         (0..count)
@@ -204,10 +204,11 @@ impl GearTeeth {
                     / f32::from(self.ring + self.sun);
                 position_deg += offset;
 
-                let angle_deg = f32::from(self.ring) / f32::from(self.planet)
+                let spin_angle_deg = f32::from(self.ring) / f32::from(self.planet)
                     * (ring_angle_deg - position_deg)
                     + 90.0
                     + 180.0 / f32::from(self.planet);
+                let angle_deg = position_deg + spin_angle_deg;
 
                 let position_rad = position_deg * PI / 180.0;
                 PlanetPose {
@@ -219,6 +220,10 @@ impl GearTeeth {
                 }
             })
             .collect()
+    }
+
+    pub(crate) fn ring_phase_offset_degrees(self) -> f32 {
+        -f32::from(self.planet % 2) * 180.0 / f32::from(self.ring)
     }
 }
 
@@ -260,6 +265,48 @@ mod tests {
             let expected_angle = index as f32 * 90.0;
             let actual_angle = planet.center.y.atan2(planet.center.x) * 180.0 / PI;
             assert!((wrap_degrees(actual_angle - expected_angle)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn ring_phase_offset_aligns_planet_teeth_for_even_and_odd_counts() {
+        let even_gears = GearTeeth::default();
+        let even_planet_pitch = 360.0 / f32::from(even_gears.planet);
+        let even_planet_tooth_phase =
+            (180.0 + 180.0 / f32::from(even_gears.planet)).rem_euclid(even_planet_pitch);
+        assert!((even_planet_tooth_phase - even_planet_pitch / 2.0).abs() < 0.001);
+        assert!(even_gears.ring_phase_offset_degrees().abs() < 0.001);
+
+        let odd_gears = GearTeeth {
+            sun: 34,
+            planet: 19,
+            ..even_gears
+        };
+        let odd_planet_pitch = 360.0 / f32::from(odd_gears.planet);
+        let odd_planet_tooth_phase =
+            (180.0 + 180.0 / f32::from(odd_gears.planet)).rem_euclid(odd_planet_pitch);
+        let odd_ring_pitch = 360.0 / f32::from(odd_gears.ring);
+        assert!(odd_planet_tooth_phase.min(odd_planet_pitch - odd_planet_tooth_phase) < 0.001);
+        assert!((odd_gears.ring_phase_offset_degrees() + odd_ring_pitch / 2.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn planet_teeth_align_at_both_meshes_at_each_cardinal_position() {
+        let gears = GearTeeth::default();
+        let planet_pitch = 360.0 / f32::from(gears.planet);
+        let half_pitch = planet_pitch / 2.0;
+        let planets = gears.planet_poses_at(0.0, 0.0, 0.0);
+
+        assert_eq!(planets.len(), 4);
+        for planet in planets {
+            let position_deg = planet.center.y.atan2(planet.center.x).to_degrees();
+            let tooth_phase_deg = planet.angle_deg + 90.0;
+            let inner_contact_phase =
+                (tooth_phase_deg - position_deg - 180.0).rem_euclid(planet_pitch);
+            let outer_contact_phase = (tooth_phase_deg - position_deg).rem_euclid(planet_pitch);
+
+            assert!((inner_contact_phase - half_pitch).abs() < 0.001);
+            assert!((outer_contact_phase - half_pitch).abs() < 0.001);
         }
     }
 
