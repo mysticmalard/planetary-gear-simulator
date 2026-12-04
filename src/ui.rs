@@ -10,8 +10,8 @@ use wgpui_components::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use crate::{
     geometry::{self, Point2},
     simulation::{
-        DcMotor, DriveMode, DriveShaft, GearMotion, GearPart, GearTeeth, MotorSystem, ShaftSpeeds,
-        SolveFor, SpeedSolveFor,
+        DcMotor, DriveMode, DriveShaft, GearMotion, GearPart, GearTeeth, MotorControlMode,
+        MotorSystem, ShaftSpeeds, SolveFor, SpeedSolveFor,
     },
 };
 
@@ -21,6 +21,7 @@ const MARK_RADIUS: f32 = 2.0;
 #[derive(Clone, Copy)]
 enum MotorParameter {
     Voltage,
+    TargetSpeed,
     Resistance,
     Constant,
 }
@@ -44,6 +45,7 @@ pub(crate) struct SimulatorView {
     carrier_speed_slider: Entity<SliderState>,
     ring_speed_slider: Entity<SliderState>,
     motor_voltage_sliders: [Entity<SliderState>; 2],
+    motor_target_speed_sliders: [Entity<SliderState>; 2],
     motor_resistance_sliders: [Entity<SliderState>; 2],
     motor_constant_sliders: [Entity<SliderState>; 2],
     subscriptions: Vec<Subscription>,
@@ -121,6 +123,22 @@ impl SimulatorView {
                         .max(12.0)
                         .step(0.1)
                         .default_value(12.0)
+                }),
+            ],
+            motor_target_speed_sliders: [
+                cx.new(|_| {
+                    SliderState::new()
+                        .min(-12_000.0)
+                        .max(12_000.0)
+                        .step(10.0)
+                        .default_value(0.0)
+                }),
+                cx.new(|_| {
+                    SliderState::new()
+                        .min(-12_000.0)
+                        .max(12_000.0)
+                        .step(10.0)
+                        .default_value(0.0)
                 }),
             ],
             motor_resistance_sliders: [
@@ -211,6 +229,10 @@ impl SimulatorView {
         for index in 0..2 {
             for (parameter, sliders) in [
                 (MotorParameter::Voltage, &self.motor_voltage_sliders),
+                (
+                    MotorParameter::TargetSpeed,
+                    &self.motor_target_speed_sliders,
+                ),
                 (MotorParameter::Resistance, &self.motor_resistance_sliders),
                 (MotorParameter::Constant, &self.motor_constant_sliders),
             ] {
@@ -370,11 +392,30 @@ impl SimulatorView {
         cx: &mut Context<Self>,
     ) {
         let motor = &mut self.motors.motors[index];
-        match parameter {
-            MotorParameter::Voltage => motor.voltage_v = value.clamp(-12.0, 12.0),
-            MotorParameter::Resistance => motor.winding_resistance_ohm = value.clamp(0.1, 10.0),
-            MotorParameter::Constant => motor.motor_constant = value.clamp(0.01, 0.2),
+        match (parameter, motor.control_mode) {
+            (MotorParameter::Voltage, MotorControlMode::Voltage) => {
+                motor.voltage_v = value.clamp(-12.0, 12.0);
+            }
+            (MotorParameter::TargetSpeed, MotorControlMode::TargetSpeed) => {
+                motor.target_speed_rad_s =
+                    value.clamp(-12_000.0, 12_000.0) * std::f32::consts::TAU / 60.0;
+            }
+            (MotorParameter::Resistance, _) => {
+                motor.winding_resistance_ohm = value.clamp(0.1, 10.0);
+            }
+            (MotorParameter::Constant, _) => motor.motor_constant = value.clamp(0.01, 0.2),
+            _ => return,
         }
+        cx.notify();
+    }
+
+    fn set_motor_control_mode(
+        &mut self,
+        index: usize,
+        mode: MotorControlMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.motors.motors[index].set_control_mode(mode);
         cx.notify();
     }
 
@@ -404,11 +445,66 @@ impl SimulatorView {
             });
         }
     }
+
+    fn sync_motor_slider_values(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for index in 0..self.motors.motors.len() {
+            let motor = self.motors.motors[index];
+            let shaft_speed = shaft_speed_rpm(motor.connection, self.speeds);
+            let target_speed = match motor.control_mode {
+                MotorControlMode::Voltage if motor.enabled => {
+                    motor.back_emf_speed_rad_s() * 60.0 / std::f32::consts::TAU
+                }
+                MotorControlMode::Voltage => shaft_speed,
+                MotorControlMode::TargetSpeed => {
+                    motor.target_speed_rad_s * 60.0 / std::f32::consts::TAU
+                }
+            };
+            let voltage = match motor.control_mode {
+                MotorControlMode::Voltage => motor.voltage_v,
+                MotorControlMode::TargetSpeed => motor.applied_voltage_v,
+            };
+
+            sync_motor_slider_value(
+                &self.motor_voltage_sliders[index],
+                voltage.clamp(-12.0, 12.0),
+                0.1,
+                window,
+                cx,
+            );
+            sync_motor_slider_value(
+                &self.motor_target_speed_sliders[index],
+                target_speed.clamp(-12_000.0, 12_000.0),
+                10.0,
+                window,
+                cx,
+            );
+        }
+    }
+}
+
+fn sync_motor_slider_value(
+    slider: &Entity<SliderState>,
+    value: f32,
+    step: f32,
+    window: &mut Window,
+    cx: &mut Context<SimulatorView>,
+) {
+    let value = (value / step).round() * step;
+    slider.update(cx, |state, cx| {
+        let current_value = match state.value() {
+            SliderValue::Single(value) => value,
+            SliderValue::Range(_, _) => return,
+        };
+        if (current_value - value).abs() >= step * 0.5 {
+            state.set_value(value, window, cx);
+        }
+    });
 }
 
 impl Render for SimulatorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.subscribe_to_sliders(window, cx);
+        self.sync_motor_slider_values(window, cx);
         let gears = self.gears;
         let sun_outline = geometry::external_gear_outline(gears.sun);
         let planet_outline = geometry::external_gear_outline(gears.planet);
@@ -567,6 +663,7 @@ impl Render for SimulatorView {
                 0,
                 self.motors.motors[0],
                 shaft_speed_rpm(self.motors.motors[0].connection, self.speeds),
+                &self.motor_target_speed_sliders[0],
                 &self.motor_voltage_sliders[0],
                 &self.motor_resistance_sliders[0],
                 &self.motor_constant_sliders[0],
@@ -577,6 +674,7 @@ impl Render for SimulatorView {
                 1,
                 self.motors.motors[1],
                 shaft_speed_rpm(self.motors.motors[1].connection, self.speeds),
+                &self.motor_target_speed_sliders[1],
                 &self.motor_voltage_sliders[1],
                 &self.motor_resistance_sliders[1],
                 &self.motor_constant_sliders[1],
@@ -817,6 +915,7 @@ fn motor_control_panel(
     index: usize,
     motor: DcMotor,
     speed_rpm: f32,
+    target_speed_slider: &Entity<SliderState>,
     voltage_slider: &Entity<SliderState>,
     resistance_slider: &Entity<SliderState>,
     constant_slider: &Entity<SliderState>,
@@ -854,6 +953,54 @@ fn motor_control_panel(
             cx,
         ));
 
+    let control_mode_buttons = div()
+        .flex()
+        .gap_1()
+        .child(motor_control_mode_button(
+            index,
+            "Voltage",
+            MotorControlMode::Voltage,
+            motor.control_mode,
+            cx,
+        ))
+        .child(motor_control_mode_button(
+            index,
+            "Target speed",
+            MotorControlMode::TargetSpeed,
+            motor.control_mode,
+            cx,
+        ));
+
+    let (voltage_label, voltage_value, voltage_disabled, target_speed_label, target_speed_value) =
+        match motor.control_mode {
+            MotorControlMode::Voltage => {
+                let derived_speed_rpm = if motor.enabled {
+                    motor.back_emf_speed_rad_s() * 60.0 / std::f32::consts::TAU
+                } else {
+                    speed_rpm
+                };
+                (
+                    "Supply voltage",
+                    motor.voltage_v,
+                    false,
+                    "Speed from back-EMF",
+                    derived_speed_rpm.clamp(-12_000.0, 12_000.0),
+                )
+            }
+            MotorControlMode::TargetSpeed => (
+                "Applied voltage",
+                motor.applied_voltage_v,
+                true,
+                "Target speed",
+                motor.target_speed_rad_s * 60.0 / std::f32::consts::TAU,
+            ),
+        };
+    let target_speed_disabled = motor.control_mode == MotorControlMode::Voltage;
+    let control_result = format!(
+        "{speed_rpm:.1} RPM actual | {:.2} A | {:.3} Nm",
+        motor.current_a, motor.torque_nm
+    );
+
     div()
         .flex()
         .flex_col()
@@ -871,12 +1018,23 @@ fn motor_control_panel(
         )
         .child(div().text_xs().child("Connect to"))
         .child(connection_buttons)
+        .child(div().text_xs().child("Control by"))
+        .child(control_mode_buttons)
         .child(motor_parameter_slider(
-            "Supply voltage",
-            motor.voltage_v,
+            voltage_label,
+            voltage_value,
             "V",
             voltage_slider,
             rgb(0xfbbf24),
+            voltage_disabled,
+        ))
+        .child(motor_parameter_slider(
+            target_speed_label,
+            target_speed_value,
+            "RPM",
+            target_speed_slider,
+            rgb(0xfbbf24),
+            target_speed_disabled,
         ))
         .child(motor_parameter_slider(
             "Winding resistance",
@@ -884,6 +1042,7 @@ fn motor_control_panel(
             "ohm",
             resistance_slider,
             rgb(0xf97316),
+            false,
         ))
         .child(motor_parameter_slider(
             "Motor constant (Kt = Ke)",
@@ -891,11 +1050,37 @@ fn motor_control_panel(
             "Nm/A",
             constant_slider,
             rgb(0xf472b6),
+            false,
         ))
-        .child(div().text_xs().child(format!(
-            "{speed_rpm:.1} RPM | {:.2} A | {:.3} Nm",
-            motor.current_a, motor.torque_nm
-        )))
+        .child(div().text_xs().child(control_result))
+}
+
+fn motor_control_mode_button(
+    motor_index: usize,
+    label: &'static str,
+    mode: MotorControlMode,
+    selected: MotorControlMode,
+    cx: &mut Context<SimulatorView>,
+) -> impl IntoElement {
+    let mode_id = match mode {
+        MotorControlMode::Voltage => 0_u32,
+        MotorControlMode::TargetSpeed => 1,
+    };
+    div()
+        .id(("motor-control-mode", (motor_index * 2) as u32 + mode_id))
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(if mode == selected {
+            rgb(0x2563eb)
+        } else {
+            rgb(0x374151)
+        })
+        .on_click(cx.listener(move |view, _, _, cx| {
+            view.set_motor_control_mode(motor_index, mode, cx);
+        }))
+        .child(label)
 }
 
 fn motor_connection_button(
@@ -956,6 +1141,7 @@ fn motor_parameter_slider(
     unit: &'static str,
     slider: &Entity<SliderState>,
     color: Rgba,
+    disabled: bool,
 ) -> impl IntoElement {
     div()
         .flex()
@@ -966,14 +1152,19 @@ fn motor_parameter_slider(
                 .flex()
                 .justify_between()
                 .child(label)
-                .child(format!("{value:.3} {unit}")),
+                .child(if unit == "RPM" {
+                    format!("{value:.0} {unit}")
+                } else {
+                    format!("{value:.3} {unit}")
+                }),
         )
         .child(
             Slider::new(slider)
                 .w_full()
                 .h(px(24.0))
                 .bg(color)
-                .text_color(rgb(0xffffff)),
+                .text_color(rgb(0xffffff))
+                .disabled(disabled),
         )
 }
 
