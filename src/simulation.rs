@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 MysticMalard
+// SPDX-License-Identifier: GPL-3.0-only
+// Planetary animation logic also contains MIT-licensed material; see THIRD_PARTY_NOTICES.
+
 use std::f32::consts::PI;
 
 use crate::geometry::Point2;

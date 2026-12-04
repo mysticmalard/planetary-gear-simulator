@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 MysticMalard
+// SPDX-License-Identifier: GPL-3.0-only
+
 use std::f32::consts::PI;
 
 const MM_PER_TOOTH: f32 = 4.0 * PI;
