@@ -1,9 +1,10 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext as _, Context, Entity, PathBuilder, Pixels, Point, Render, Rgba, Subscription,
-    Timer, Window, canvas, div, point, prelude::*, px, rgb,
+    AppContext as _, Context, Entity, PathBuilder, Pixels, Point, Render, Rgba, ScrollHandle,
+    Subscription, Timer, Window, canvas, div, point, prelude::*, px, rgb,
 };
+use wgpui_components::resizable::{h_resizable, resizable_panel};
 use wgpui_components::slider::{Slider, SliderEvent, SliderState, SliderValue};
 
 use crate::{
@@ -14,8 +15,6 @@ use crate::{
     },
 };
 
-const SCENE_WIDTH: f32 = 620.0;
-const SCENE_HEIGHT: f32 = 520.0;
 const RING_MARGIN: f32 = 20.0;
 const MARK_RADIUS: f32 = 2.0;
 
@@ -33,6 +32,7 @@ pub(crate) struct SimulatorView {
     manual_speeds: ShaftSpeeds,
     motors: MotorSystem,
     drive_mode: DriveMode,
+    controls_scroll: ScrollHandle,
     solve_for: SolveFor,
     speed_solve_for: SpeedSolveFor,
     gear_controls_expanded: bool,
@@ -60,6 +60,7 @@ impl SimulatorView {
             manual_speeds: ShaftSpeeds::default(),
             motors,
             drive_mode: DriveMode::Manual,
+            controls_scroll: ScrollHandle::new(),
             solve_for: SolveFor::default(),
             speed_solve_for: SpeedSolveFor::default(),
             gear_controls_expanded: false,
@@ -430,16 +431,17 @@ impl Render for SimulatorView {
             .id("gear-controls-toggle")
             .flex()
             .justify_between()
-            .px_3()
-            .py_2()
+            .px_2()
+            .py_1()
+            .text_sm()
             .rounded_md()
             .cursor_pointer()
-            .bg(rgb(0x374151))
+            .bg(rgb(0x273449))
             .on_click(cx.listener(|view, _, _, cx| {
                 view.gear_controls_expanded = !view.gear_controls_expanded;
                 cx.notify();
             }))
-            .child("Gear teeth")
+            .child("Gear setup")
             .child(if self.gear_controls_expanded {
                 "v"
             } else {
@@ -581,38 +583,38 @@ impl Render for SimulatorView {
                 cx,
             ));
 
-        let mut controls = div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .w(px(270.0))
-            .h_full()
-            .overflow_y_scroll()
-            .flex_shrink_0()
-            .child(div().text_xl().child("Planetary Gear Simulator"))
-            .child(div().text_sm().child("Drive mode"))
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(drive_mode_button(
-                        "Manual",
-                        DriveMode::Manual,
-                        self.drive_mode,
-                        cx,
-                    ))
-                    .child(drive_mode_button(
-                        "Motors",
-                        DriveMode::Motors,
-                        self.drive_mode,
-                        cx,
-                    )),
-            )
-            .child(gear_controls_toggle);
-        if self.gear_controls_expanded {
-            controls = controls.child(gear_controls);
-        }
-        controls = controls.child(div().text_sm().child(gear_summary));
+        let mut controls = gpui::Styled::scrollbar_width(
+            div()
+                .id("simulator-controls")
+                .flex()
+                .flex_col()
+                .gap_4()
+                .w_full()
+                .h_full()
+                .overflow_y_scroll(),
+            px(6.0),
+        )
+        .track_scroll(&self.controls_scroll)
+        .flex_shrink_0()
+        .child(div().text_xl().child("Planetary Gear Simulator"))
+        .child(div().text_sm().child("Drive mode"))
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .child(drive_mode_button(
+                    "Manual",
+                    DriveMode::Manual,
+                    self.drive_mode,
+                    cx,
+                ))
+                .child(drive_mode_button(
+                    "Motors",
+                    DriveMode::Motors,
+                    self.drive_mode,
+                    cx,
+                )),
+        );
         match self.drive_mode {
             DriveMode::Manual => {
                 controls = controls.child(
@@ -634,6 +636,15 @@ impl Render for SimulatorView {
                 );
                 controls = controls.child(motor_controls);
             }
+        }
+        controls = controls.child(
+            div()
+                .text_xs()
+                .child(format!("Current gearing: {gear_summary}")),
+        );
+        controls = controls.child(gear_controls_toggle);
+        if self.gear_controls_expanded {
+            controls = controls.child(gear_controls);
         }
 
         let scene = div()
@@ -700,21 +711,28 @@ impl Render for SimulatorView {
                         }
                     },
                 )
-                .w(px(SCENE_WIDTH))
-                .h(px(SCENE_HEIGHT)),
+                .size_full(),
             );
 
         div()
-            .flex()
-            .flex_row()
-            .gap_6()
             .p_6()
             .bg(rgb(0x1f2937))
             .size_full()
-            .items_center()
             .text_color(rgb(0xffffff))
-            .child(controls)
-            .child(scene)
+            .child(
+                h_resizable("simulator-panels")
+                    .child(
+                        resizable_panel()
+                            .size(px(270.0))
+                            .size_range(px(220.0)..px(480.0))
+                            .child(controls),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size_range(px(360.0)..px(10_000.0))
+                            .child(scene),
+                    ),
+            )
     }
 }
 
