@@ -9,8 +9,8 @@ use crate::geometry::Point2;
 const REVOLUTIONS_TO_RADIANS: f32 = 2.0 * PI;
 const FIXED_STEP_SECONDS: f32 = 1.0 / 120.0;
 const MAX_MOTOR_VOLTAGE_V: f32 = 12.0;
-const SPEED_CONTROLLER_BANDWIDTH_RAD_S: f32 = 20.0;
-const SPEED_CONTROLLER_INTEGRAL_GAIN: f32 = 2.0;
+const SPEED_CONTROLLER_BANDWIDTH_RAD_S: f32 = 30.0;
+const SPEED_CONTROLLER_INTEGRAL_GAIN: f32 = 0.5;
 const STEEL_DENSITY_KG_M3: f32 = 7_850.0;
 const GEAR_FACE_WIDTH_M: f32 = 0.01;
 const CARRIER_PLATE_WIDTH_M: f32 = 0.002;
@@ -754,6 +754,32 @@ mod tests {
                     < 0.001
             );
         }
+    }
+
+    #[test]
+    fn target_speed_controller_limits_step_overshoot() {
+        let gears = GearTeeth::default();
+        let mut motion = GearMotion::default();
+        let mut speeds = ShaftSpeeds::default();
+        let mut motors = MotorSystem::default();
+        motors.motors[0].control_mode = MotorControlMode::TargetSpeed;
+        motors.motors[0].target_speed_rad_s = 100.0;
+
+        let mut positive_peak = f32::NEG_INFINITY;
+        for _ in 0..120 * 10 {
+            motion.advance_with_motors(gears, &mut speeds, &mut motors, FIXED_STEP_SECONDS);
+            positive_peak = positive_peak.max(speeds.sun_rps * REVOLUTIONS_TO_RADIANS);
+        }
+
+        motors.motors[0].target_speed_rad_s = -100.0;
+        let mut negative_peak = f32::INFINITY;
+        for _ in 0..120 * 10 {
+            motion.advance_with_motors(gears, &mut speeds, &mut motors, FIXED_STEP_SECONDS);
+            negative_peak = negative_peak.min(speeds.sun_rps * REVOLUTIONS_TO_RADIANS);
+        }
+
+        assert!(positive_peak <= 110.0, "positive peak was {positive_peak}");
+        assert!(negative_peak >= -110.0, "negative peak was {negative_peak}");
     }
 
     #[test]
