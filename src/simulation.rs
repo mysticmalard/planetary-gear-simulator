@@ -10,7 +10,7 @@ const REVOLUTIONS_TO_RADIANS: f32 = 2.0 * PI;
 const FIXED_STEP_SECONDS: f32 = 1.0 / 120.0;
 const MAX_MOTOR_VOLTAGE_V: f32 = 12.0;
 const SPEED_CONTROLLER_BANDWIDTH_RAD_S: f32 = 30.0;
-const SPEED_CONTROLLER_INTEGRAL_GAIN: f32 = 0.5;
+const SPEED_CONTROLLER_DERIVATIVE_TIME_CONSTANT_SECONDS: f32 = 0.02;
 const STEEL_DENSITY_KG_M3: f32 = 7_850.0;
 const GEAR_FACE_WIDTH_M: f32 = 0.01;
 const CARRIER_PLATE_WIDTH_M: f32 = 0.002;
@@ -146,7 +146,7 @@ pub(crate) struct DcMotor {
     pub rotor_inertia_kg_m2: f32,
     pub current_a: f32,
     pub torque_nm: f32,
-    speed_controller_integral_v: f32,
+    previous_speed_rad_s: Option<f32>,
 }
 
 impl DcMotor {
@@ -168,38 +168,30 @@ impl DcMotor {
     fn command_voltage(&mut self, shaft_speed_rad_s: f32, elapsed_seconds: f32) -> f32 {
         if !self.enabled || self.connection == DriveShaft::Disconnected {
             self.applied_voltage_v = 0.0;
-            self.speed_controller_integral_v = 0.0;
+            self.previous_speed_rad_s = None;
             return 0.0;
         }
 
         let voltage = match self.control_mode {
             MotorControlMode::Voltage => self.voltage_v,
             MotorControlMode::TargetSpeed => {
-                // Feed-forward offsets back-EMF; PI correction handles speed error and load.
+                // Feed-forward offsets back-EMF; PD correction damps speed error and acceleration.
                 let speed_error = self.target_speed_rad_s - shaft_speed_rad_s;
                 let proportional_gain = self.motor_constant
                     + self.winding_resistance_ohm
                         * self.rotor_inertia_kg_m2
                         * SPEED_CONTROLLER_BANDWIDTH_RAD_S
                         / self.motor_constant;
-                let integral_gain = proportional_gain * SPEED_CONTROLLER_INTEGRAL_GAIN;
-                let integral_candidate = (self.speed_controller_integral_v
-                    + integral_gain * speed_error * elapsed_seconds)
-                    .clamp(-MAX_MOTOR_VOLTAGE_V, MAX_MOTOR_VOLTAGE_V);
+                let derivative_gain =
+                    proportional_gain * SPEED_CONTROLLER_DERIVATIVE_TIME_CONSTANT_SECONDS;
+                let speed_derivative = self
+                    .previous_speed_rad_s
+                    .map(|previous| (shaft_speed_rad_s - previous) / elapsed_seconds)
+                    .unwrap_or(0.0);
+                self.previous_speed_rad_s = Some(shaft_speed_rad_s);
                 let feed_forward_voltage = self.motor_constant * self.target_speed_rad_s;
-                let unsaturated_voltage =
-                    feed_forward_voltage + proportional_gain * speed_error + integral_candidate;
-
-                if (-MAX_MOTOR_VOLTAGE_V..=MAX_MOTOR_VOLTAGE_V).contains(&unsaturated_voltage)
-                    || (unsaturated_voltage > MAX_MOTOR_VOLTAGE_V && speed_error < 0.0)
-                    || (unsaturated_voltage < -MAX_MOTOR_VOLTAGE_V && speed_error > 0.0)
-                {
-                    self.speed_controller_integral_v = integral_candidate;
-                }
-
-                feed_forward_voltage
-                    + proportional_gain * speed_error
-                    + self.speed_controller_integral_v
+                feed_forward_voltage + proportional_gain * speed_error
+                    - derivative_gain * speed_derivative
             }
         }
         .clamp(-MAX_MOTOR_VOLTAGE_V, MAX_MOTOR_VOLTAGE_V);
@@ -210,7 +202,7 @@ impl DcMotor {
     pub(crate) fn set_control_mode(&mut self, mode: MotorControlMode) {
         if self.control_mode != mode {
             self.control_mode = mode;
-            self.speed_controller_integral_v = 0.0;
+            self.previous_speed_rad_s = None;
         }
     }
 }
@@ -229,7 +221,7 @@ impl Default for DcMotor {
             rotor_inertia_kg_m2: 0.0001,
             current_a: 0.0,
             torque_nm: 0.0,
-            speed_controller_integral_v: 0.0,
+            previous_speed_rad_s: None,
         }
     }
 }
@@ -267,7 +259,7 @@ impl MotorSystem {
                 motor.current_a = 0.0;
                 motor.torque_nm = 0.0;
                 motor.applied_voltage_v = 0.0;
-                motor.speed_controller_integral_v = 0.0;
+                motor.previous_speed_rad_s = None;
                 continue;
             };
 
@@ -740,10 +732,9 @@ mod tests {
             let actual_speed_rad_s = speeds.sun_rps * REVOLUTIONS_TO_RADIANS;
             assert!(
                 (actual_speed_rad_s - target_speed_rad_s).abs() < 2.0,
-                "target {target_speed_rad_s} rad/s, actual {actual_speed_rad_s} rad/s, voltage {} V, current {} A, integral {} V",
+                "target {target_speed_rad_s} rad/s, actual {actual_speed_rad_s} rad/s, voltage {} V, current {} A",
                 motors.motors[0].applied_voltage_v,
-                motors.motors[0].current_a,
-                motors.motors[0].speed_controller_integral_v
+                motors.motors[0].current_a
             );
             assert!(motors.motors[0].applied_voltage_v.abs() <= MAX_MOTOR_VOLTAGE_V);
             assert!(motors.motors[0].current_a.abs() < 0.1);
@@ -757,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn target_speed_controller_limits_step_overshoot() {
+    fn target_speed_controller_limits_overshoot_and_target_crossings() {
         let gears = GearTeeth::default();
         let mut motion = GearMotion::default();
         let mut speeds = ShaftSpeeds::default();
@@ -766,24 +757,69 @@ mod tests {
         motors.motors[0].target_speed_rad_s = 100.0;
 
         let mut positive_peak = f32::NEG_INFINITY;
+        let mut positive_crossings = 0;
+        let mut previous_speed = 0.0;
         for _ in 0..120 * 10 {
             motion.advance_with_motors(gears, &mut speeds, &mut motors, FIXED_STEP_SECONDS);
-            positive_peak = positive_peak.max(speeds.sun_rps * REVOLUTIONS_TO_RADIANS);
+            let speed = speeds.sun_rps * REVOLUTIONS_TO_RADIANS;
+            positive_peak = positive_peak.max(speed);
+            if (previous_speed - 100.0) * (speed - 100.0) < 0.0 {
+                positive_crossings += 1;
+            }
+            previous_speed = speed;
         }
 
         motors.motors[0].target_speed_rad_s = -100.0;
         let mut negative_peak = f32::INFINITY;
+        let mut negative_crossings = 0;
         for _ in 0..120 * 10 {
             motion.advance_with_motors(gears, &mut speeds, &mut motors, FIXED_STEP_SECONDS);
-            negative_peak = negative_peak.min(speeds.sun_rps * REVOLUTIONS_TO_RADIANS);
+            let speed = speeds.sun_rps * REVOLUTIONS_TO_RADIANS;
+            negative_peak = negative_peak.min(speed);
+            if (previous_speed + 100.0) * (speed + 100.0) < 0.0 {
+                negative_crossings += 1;
+            }
+            previous_speed = speed;
         }
 
         assert!(positive_peak <= 110.0, "positive peak was {positive_peak}");
         assert!(negative_peak >= -110.0, "negative peak was {negative_peak}");
+        assert!(
+            positive_crossings <= 1,
+            "positive crossings: {positive_crossings}"
+        );
+        assert!(
+            negative_crossings <= 1,
+            "negative crossings: {negative_crossings}"
+        );
     }
 
     #[test]
-    fn target_speed_controller_anti_windup_holds_voltage_at_supply_limit() {
+    fn target_speed_controller_uses_derivative_damping() {
+        let mut motor = DcMotor {
+            connection: DriveShaft::Sun,
+            enabled: true,
+            control_mode: MotorControlMode::TargetSpeed,
+            target_speed_rad_s: 100.0,
+            ..DcMotor::default()
+        };
+        let steady_voltage = motor.command_voltage(100.0, FIXED_STEP_SECONDS);
+
+        let mut accelerating_motor = DcMotor {
+            connection: DriveShaft::Sun,
+            enabled: true,
+            control_mode: MotorControlMode::TargetSpeed,
+            target_speed_rad_s: 100.0,
+            ..DcMotor::default()
+        };
+        accelerating_motor.command_voltage(99.0, FIXED_STEP_SECONDS);
+        let accelerating_voltage = accelerating_motor.command_voltage(100.0, FIXED_STEP_SECONDS);
+
+        assert!(accelerating_voltage < steady_voltage);
+    }
+
+    #[test]
+    fn target_speed_controller_clamps_unreachable_target_voltage() {
         let mut motor = DcMotor {
             connection: DriveShaft::Sun,
             enabled: true,
@@ -797,7 +833,6 @@ mod tests {
         }
 
         assert_eq!(motor.applied_voltage_v, MAX_MOTOR_VOLTAGE_V);
-        assert_eq!(motor.speed_controller_integral_v, 0.0);
     }
 
     #[test]
@@ -851,7 +886,7 @@ mod tests {
         for motor in &mut motors.motors {
             motor.connection = DriveShaft::Disconnected;
             motor.applied_voltage_v = 7.0;
-            motor.speed_controller_integral_v = 2.0;
+            motor.previous_speed_rad_s = Some(42.0);
         }
 
         motors.advance_one_step(gears, &mut speeds);
@@ -870,7 +905,7 @@ mod tests {
             motors
                 .motors
                 .iter()
-                .all(|motor| motor.speed_controller_integral_v == 0.0)
+                .all(|motor| motor.previous_speed_rad_s.is_none())
         );
     }
 }
