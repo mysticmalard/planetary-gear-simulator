@@ -8,7 +8,10 @@ use wgpui_components::slider::{Slider, SliderEvent, SliderState, SliderValue};
 
 use crate::{
     geometry::{self, Point2},
-    simulation::{GearMotion, GearPart, GearTeeth, ShaftSpeeds, SolveFor, SpeedSolveFor},
+    simulation::{
+        DcMotor, DriveMode, DriveShaft, GearMotion, GearPart, GearTeeth, MotorSystem, ShaftSpeeds,
+        SolveFor, SpeedSolveFor,
+    },
 };
 
 const SCENE_WIDTH: f32 = 620.0;
@@ -16,10 +19,20 @@ const SCENE_HEIGHT: f32 = 520.0;
 const RING_MARGIN: f32 = 20.0;
 const MARK_RADIUS: f32 = 2.0;
 
+#[derive(Clone, Copy)]
+enum MotorParameter {
+    Voltage,
+    Resistance,
+    Constant,
+}
+
 pub(crate) struct SimulatorView {
     gears: GearTeeth,
     motion: GearMotion,
     speeds: ShaftSpeeds,
+    manual_speeds: ShaftSpeeds,
+    motors: MotorSystem,
+    drive_mode: DriveMode,
     solve_for: SolveFor,
     speed_solve_for: SpeedSolveFor,
     gear_controls_expanded: bool,
@@ -30,16 +43,23 @@ pub(crate) struct SimulatorView {
     sun_speed_slider: Entity<SliderState>,
     carrier_speed_slider: Entity<SliderState>,
     ring_speed_slider: Entity<SliderState>,
+    motor_voltage_sliders: [Entity<SliderState>; 2],
+    motor_resistance_sliders: [Entity<SliderState>; 2],
+    motor_constant_sliders: [Entity<SliderState>; 2],
     subscriptions: Vec<Subscription>,
 }
 
 impl SimulatorView {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         let gears = GearTeeth::default();
+        let motors = MotorSystem::default();
         let mut view = Self {
             gears,
             motion: GearMotion::default(),
             speeds: ShaftSpeeds::default(),
+            manual_speeds: ShaftSpeeds::default(),
+            motors,
+            drive_mode: DriveMode::Manual,
             solve_for: SolveFor::default(),
             speed_solve_for: SpeedSolveFor::default(),
             gear_controls_expanded: false,
@@ -86,9 +106,57 @@ impl SimulatorView {
                     .step(0.1)
                     .default_value(0.0)
             }),
+            motor_voltage_sliders: [
+                cx.new(|_| {
+                    SliderState::new()
+                        .min(-12.0)
+                        .max(12.0)
+                        .step(0.1)
+                        .default_value(12.0)
+                }),
+                cx.new(|_| {
+                    SliderState::new()
+                        .min(-12.0)
+                        .max(12.0)
+                        .step(0.1)
+                        .default_value(12.0)
+                }),
+            ],
+            motor_resistance_sliders: [
+                cx.new(|_| {
+                    SliderState::new()
+                        .min(0.1)
+                        .max(10.0)
+                        .step(0.1)
+                        .default_value(2.0)
+                }),
+                cx.new(|_| {
+                    SliderState::new()
+                        .min(0.1)
+                        .max(10.0)
+                        .step(0.1)
+                        .default_value(2.0)
+                }),
+            ],
+            motor_constant_sliders: [
+                cx.new(|_| {
+                    SliderState::new()
+                        .min(0.01)
+                        .max(0.2)
+                        .step(0.005)
+                        .default_value(0.05)
+                }),
+                cx.new(|_| {
+                    SliderState::new()
+                        .min(0.01)
+                        .max(0.2)
+                        .step(0.005)
+                        .default_value(0.05)
+                }),
+            ],
             subscriptions: Vec::new(),
         };
-        view.speeds
+        view.manual_speeds
             .update_derived_speed(gears, view.speed_solve_for);
 
         cx.spawn(async move |this, cx| {
@@ -100,7 +168,16 @@ impl SimulatorView {
                 last_tick = now;
                 if this
                     .update(cx, |view, cx| {
-                        if view.motion.advance(view.speeds, elapsed) {
+                        let advanced = match view.drive_mode {
+                            DriveMode::Manual => view.motion.advance(view.speeds, elapsed),
+                            DriveMode::Motors => view.motion.advance_with_motors(
+                                view.gears,
+                                &mut view.speeds,
+                                &mut view.motors,
+                                elapsed,
+                            ),
+                        };
+                        if advanced {
                             cx.notify();
                         }
                     })
@@ -129,6 +206,25 @@ impl SimulatorView {
                 }
             },
         ));
+
+        for index in 0..2 {
+            for (parameter, sliders) in [
+                (MotorParameter::Voltage, &self.motor_voltage_sliders),
+                (MotorParameter::Resistance, &self.motor_resistance_sliders),
+                (MotorParameter::Constant, &self.motor_constant_sliders),
+            ] {
+                let slider = sliders[index].clone();
+                self.subscriptions.push(cx.subscribe_in(
+                    &slider,
+                    window,
+                    move |view, _, event: &SliderEvent, _, cx| {
+                        if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                            view.update_motor_parameter(index, parameter, *value, cx);
+                        }
+                    },
+                ));
+            }
+        }
 
         let sun_speed_slider = self.sun_speed_slider.clone();
         self.subscriptions.push(cx.subscribe_in(
@@ -195,8 +291,14 @@ impl SimulatorView {
     ) {
         self.gears
             .set_tooth_count(self.solve_for, gear, value.round() as u16);
-        self.speeds
+        self.manual_speeds
             .update_derived_speed(self.gears, self.speed_solve_for);
+        if self.drive_mode == DriveMode::Manual {
+            self.speeds = self.manual_speeds;
+        } else {
+            self.speeds
+                .update_derived_speed(self.gears, self.speed_solve_for);
+        }
         self.sync_slider_values(window, cx);
         self.sync_speed_slider_values(window, cx);
         cx.notify();
@@ -215,8 +317,11 @@ impl SimulatorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.speeds
+        self.manual_speeds
             .set_manual_speed(self.gears, self.speed_solve_for, shaft, value);
+        if self.drive_mode == DriveMode::Manual {
+            self.speeds = self.manual_speeds;
+        }
         self.sync_speed_slider_values(window, cx);
         cx.notify();
     }
@@ -228,8 +333,47 @@ impl SimulatorView {
         cx: &mut Context<Self>,
     ) {
         self.speed_solve_for = solve_for;
-        self.speeds.update_derived_speed(self.gears, solve_for);
+        self.manual_speeds
+            .update_derived_speed(self.gears, solve_for);
+        if self.drive_mode == DriveMode::Manual {
+            self.speeds = self.manual_speeds;
+        }
         self.sync_speed_slider_values(window, cx);
+        cx.notify();
+    }
+
+    fn set_drive_mode(&mut self, mode: DriveMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.drive_mode = mode;
+        if mode == DriveMode::Manual {
+            self.speeds = self.manual_speeds;
+            self.sync_speed_slider_values(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_motor_connection(&mut self, index: usize, shaft: DriveShaft, cx: &mut Context<Self>) {
+        self.motors.motors[index].connection = shaft;
+        cx.notify();
+    }
+
+    fn toggle_motor(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.motors.motors[index].enabled = !self.motors.motors[index].enabled;
+        cx.notify();
+    }
+
+    fn update_motor_parameter(
+        &mut self,
+        index: usize,
+        parameter: MotorParameter,
+        value: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let motor = &mut self.motors.motors[index];
+        match parameter {
+            MotorParameter::Voltage => motor.voltage_v = value.clamp(-12.0, 12.0),
+            MotorParameter::Resistance => motor.winding_resistance_ohm = value.clamp(0.1, 10.0),
+            MotorParameter::Constant => motor.motor_constant = value.clamp(0.01, 0.2),
+        }
         cx.notify();
     }
 
@@ -247,9 +391,12 @@ impl SimulatorView {
 
     fn sync_speed_slider_values(&self, window: &mut Window, cx: &mut Context<Self>) {
         for (slider, value) in [
-            (&self.sun_speed_slider, self.speeds.sun_rps * 60.0),
-            (&self.carrier_speed_slider, self.speeds.carrier_rps * 60.0),
-            (&self.ring_speed_slider, self.speeds.ring_rps * 60.0),
+            (&self.sun_speed_slider, self.manual_speeds.sun_rps * 60.0),
+            (
+                &self.carrier_speed_slider,
+                self.manual_speeds.carrier_rps * 60.0,
+            ),
+            (&self.ring_speed_slider, self.manual_speeds.ring_rps * 60.0),
         ] {
             slider.update(cx, |state, cx| {
                 state.set_value(value, window, cx);
@@ -390,24 +537,48 @@ impl Render for SimulatorView {
             )
             .child(manual_speed_slider(
                 "Sun speed",
-                self.speeds.sun_rps * 60.0,
+                self.manual_speeds.sun_rps * 60.0,
                 &self.sun_speed_slider,
                 self.speed_solve_for == SpeedSolveFor::Sun,
                 rgb(0x44dddd),
             ))
             .child(manual_speed_slider(
                 "Carrier speed",
-                self.speeds.carrier_rps * 60.0,
+                self.manual_speeds.carrier_rps * 60.0,
                 &self.carrier_speed_slider,
                 self.speed_solve_for == SpeedSolveFor::Carrier,
                 rgb(0xff8888),
             ))
             .child(manual_speed_slider(
                 "Ring speed",
-                self.speeds.ring_rps * 60.0,
+                self.manual_speeds.ring_rps * 60.0,
                 &self.ring_speed_slider,
                 self.speed_solve_for == SpeedSolveFor::Ring,
                 rgb(0x88ff88),
+            ));
+        let motor_controls = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(motor_control_panel(
+                "Motor 1",
+                0,
+                self.motors.motors[0],
+                shaft_speed_rpm(self.motors.motors[0].connection, self.speeds),
+                &self.motor_voltage_sliders[0],
+                &self.motor_resistance_sliders[0],
+                &self.motor_constant_sliders[0],
+                cx,
+            ))
+            .child(motor_control_panel(
+                "Motor 2",
+                1,
+                self.motors.motors[1],
+                shaft_speed_rpm(self.motors.motors[1].connection, self.speeds),
+                &self.motor_voltage_sliders[1],
+                &self.motor_resistance_sliders[1],
+                &self.motor_constant_sliders[1],
+                cx,
             ));
 
         let mut controls = div()
@@ -419,15 +590,50 @@ impl Render for SimulatorView {
             .overflow_y_scroll()
             .flex_shrink_0()
             .child(div().text_xl().child("Planetary Gear Simulator"))
+            .child(div().text_sm().child("Drive mode"))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(drive_mode_button(
+                        "Manual",
+                        DriveMode::Manual,
+                        self.drive_mode,
+                        cx,
+                    ))
+                    .child(drive_mode_button(
+                        "Motors",
+                        DriveMode::Motors,
+                        self.drive_mode,
+                        cx,
+                    )),
+            )
             .child(gear_controls_toggle);
         if self.gear_controls_expanded {
             controls = controls.child(gear_controls);
         }
-        controls = controls
-            .child(div().text_sm().child(gear_summary))
-            .child(speed_controls_toggle);
-        if self.speed_controls_expanded {
-            controls = controls.child(speed_controls);
+        controls = controls.child(div().text_sm().child(gear_summary));
+        match self.drive_mode {
+            DriveMode::Manual => {
+                controls = controls.child(
+                    div()
+                        .text_xs()
+                        .child("Drive motors are inactive in manual mode."),
+                );
+                controls = controls.child(speed_controls_toggle);
+                if self.speed_controls_expanded {
+                    controls = controls.child(speed_controls);
+                }
+            }
+            DriveMode::Motors => {
+                controls = controls.child(div().text_sm().child("Drive motors"));
+                controls = controls.child(
+                    div()
+                        .text_xs()
+                        .child("DC motors with back-EMF; no inductance or external load."),
+                );
+                controls = controls.child(motor_controls);
+            }
         }
 
         let scene = div()
@@ -535,6 +741,29 @@ fn solve_mode_button(
         .child(label)
 }
 
+fn drive_mode_button(
+    label: &'static str,
+    mode: DriveMode,
+    selected: DriveMode,
+    cx: &mut Context<SimulatorView>,
+) -> impl IntoElement {
+    div()
+        .id(label)
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(if mode == selected {
+            rgb(0x2563eb)
+        } else {
+            rgb(0x374151)
+        })
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.set_drive_mode(mode, window, cx);
+        }))
+        .child(label)
+}
+
 fn speed_solve_mode_button(
     label: &'static str,
     mode: SpeedSolveFor,
@@ -563,6 +792,180 @@ fn speed_solve_mode_button(
             view.set_speed_solve_for(mode, window, cx);
         }))
         .child(label)
+}
+
+fn motor_control_panel(
+    label: &'static str,
+    index: usize,
+    motor: DcMotor,
+    speed_rpm: f32,
+    voltage_slider: &Entity<SliderState>,
+    resistance_slider: &Entity<SliderState>,
+    constant_slider: &Entity<SliderState>,
+    cx: &mut Context<SimulatorView>,
+) -> impl IntoElement {
+    let connection_buttons = div()
+        .flex()
+        .gap_1()
+        .child(motor_connection_button(
+            index,
+            "Off",
+            DriveShaft::Disconnected,
+            motor.connection,
+            cx,
+        ))
+        .child(motor_connection_button(
+            index,
+            "Sun",
+            DriveShaft::Sun,
+            motor.connection,
+            cx,
+        ))
+        .child(motor_connection_button(
+            index,
+            "Carrier",
+            DriveShaft::Carrier,
+            motor.connection,
+            cx,
+        ))
+        .child(motor_connection_button(
+            index,
+            "Ring",
+            DriveShaft::Ring,
+            motor.connection,
+            cx,
+        ));
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_2()
+        .rounded_md()
+        .bg(rgb(0x273449))
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .items_center()
+                .child(div().text_sm().child(label))
+                .child(motor_enabled_button(index, motor.enabled, cx)),
+        )
+        .child(div().text_xs().child("Connect to"))
+        .child(connection_buttons)
+        .child(motor_parameter_slider(
+            "Supply voltage",
+            motor.voltage_v,
+            "V",
+            voltage_slider,
+            rgb(0xfbbf24),
+        ))
+        .child(motor_parameter_slider(
+            "Winding resistance",
+            motor.winding_resistance_ohm,
+            "ohm",
+            resistance_slider,
+            rgb(0xf97316),
+        ))
+        .child(motor_parameter_slider(
+            "Motor constant (Kt = Ke)",
+            motor.motor_constant,
+            "Nm/A",
+            constant_slider,
+            rgb(0xf472b6),
+        ))
+        .child(div().text_xs().child(format!(
+            "{speed_rpm:.1} RPM | {:.2} A | {:.3} Nm",
+            motor.current_a, motor.torque_nm
+        )))
+}
+
+fn motor_connection_button(
+    motor_index: usize,
+    label: &'static str,
+    shaft: DriveShaft,
+    selected: DriveShaft,
+    cx: &mut Context<SimulatorView>,
+) -> impl IntoElement {
+    let shaft_id = match shaft {
+        DriveShaft::Disconnected => 0_u32,
+        DriveShaft::Sun => 1,
+        DriveShaft::Carrier => 2,
+        DriveShaft::Ring => 3,
+    };
+    div()
+        .id(("motor-connection", (motor_index * 4) as u32 + shaft_id))
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(if shaft == selected {
+            rgb(0x2563eb)
+        } else {
+            rgb(0x374151)
+        })
+        .on_click(cx.listener(move |view, _, _, cx| {
+            view.set_motor_connection(motor_index, shaft, cx);
+        }))
+        .child(label)
+}
+
+fn motor_enabled_button(
+    motor_index: usize,
+    enabled: bool,
+    cx: &mut Context<SimulatorView>,
+) -> impl IntoElement {
+    div()
+        .id(("motor-enabled", motor_index as u32))
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(if enabled {
+            rgb(0x15803d)
+        } else {
+            rgb(0x374151)
+        })
+        .on_click(cx.listener(move |view, _, _, cx| {
+            view.toggle_motor(motor_index, cx);
+        }))
+        .child(if enabled { "Enabled" } else { "Disabled" })
+}
+
+fn motor_parameter_slider(
+    label: &'static str,
+    value: f32,
+    unit: &'static str,
+    slider: &Entity<SliderState>,
+    color: Rgba,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .child(label)
+                .child(format!("{value:.3} {unit}")),
+        )
+        .child(
+            Slider::new(slider)
+                .w_full()
+                .h(px(24.0))
+                .bg(color)
+                .text_color(rgb(0xffffff)),
+        )
+}
+
+fn shaft_speed_rpm(shaft: DriveShaft, speeds: ShaftSpeeds) -> f32 {
+    match shaft {
+        DriveShaft::Disconnected => 0.0,
+        DriveShaft::Sun => speeds.sun_rps * 60.0,
+        DriveShaft::Carrier => speeds.carrier_rps * 60.0,
+        DriveShaft::Ring => speeds.ring_rps * 60.0,
+    }
 }
 
 fn tooth_slider(
