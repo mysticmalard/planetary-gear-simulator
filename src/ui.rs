@@ -22,6 +22,8 @@ pub(crate) struct SimulatorView {
     speeds: ShaftSpeeds,
     solve_for: SolveFor,
     speed_solve_for: SpeedSolveFor,
+    gear_controls_expanded: bool,
+    speed_controls_expanded: bool,
     sun_slider: Entity<SliderState>,
     planet_slider: Entity<SliderState>,
     ring_slider: Entity<SliderState>,
@@ -40,6 +42,8 @@ impl SimulatorView {
             speeds: ShaftSpeeds::default(),
             solve_for: SolveFor::default(),
             speed_solve_for: SpeedSolveFor::default(),
+            gear_controls_expanded: false,
+            speed_controls_expanded: false,
             sun_slider: cx.new(|_| {
                 SliderState::new()
                     .min(4.0)
@@ -275,15 +279,48 @@ impl Render for SimulatorView {
             gears.sun, gears.planet, gears.ring, gears.num_planets
         );
 
-        let controls = div()
+        let gear_controls_toggle = div()
+            .id("gear-controls-toggle")
+            .flex()
+            .justify_between()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(rgb(0x374151))
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.gear_controls_expanded = !view.gear_controls_expanded;
+                cx.notify();
+            }))
+            .child("Gear teeth")
+            .child(if self.gear_controls_expanded {
+                "v"
+            } else {
+                ">"
+            });
+        let speed_controls_toggle = div()
+            .id("speed-controls-toggle")
+            .flex()
+            .justify_between()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(rgb(0x374151))
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.speed_controls_expanded = !view.speed_controls_expanded;
+                cx.notify();
+            }))
+            .child("Manual shaft speeds (RPM)")
+            .child(if self.speed_controls_expanded {
+                "v"
+            } else {
+                ">"
+            });
+        let gear_controls = div()
             .flex()
             .flex_col()
-            .gap_4()
-            .w(px(270.0))
-            .h_full()
-            .overflow_y_scroll()
-            .flex_shrink_0()
-            .child(div().text_xl().child("Planetary Gear Simulator"))
+            .gap_2()
             .child(div().text_sm().child("Solve for"))
             .child(
                 div()
@@ -323,9 +360,11 @@ impl Render for SimulatorView {
                 &self.ring_slider,
                 self.solve_for == SolveFor::Ring,
                 rgb(0x88ff88),
-            ))
-            .child(div().text_sm().child(gear_summary))
-            .child(div().text_sm().child("Manual shaft speeds (RPM)"))
+            ));
+        let speed_controls = div()
+            .flex()
+            .flex_col()
+            .gap_2()
             .child(
                 div()
                     .flex()
@@ -371,6 +410,26 @@ impl Render for SimulatorView {
                 rgb(0x88ff88),
             ));
 
+        let mut controls = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w(px(270.0))
+            .h_full()
+            .overflow_y_scroll()
+            .flex_shrink_0()
+            .child(div().text_xl().child("Planetary Gear Simulator"))
+            .child(gear_controls_toggle);
+        if self.gear_controls_expanded {
+            controls = controls.child(gear_controls);
+        }
+        controls = controls
+            .child(div().text_sm().child(gear_summary))
+            .child(speed_controls_toggle);
+        if self.speed_controls_expanded {
+            controls = controls.child(speed_controls);
+        }
+
         let scene = div()
             .flex()
             .flex_col()
@@ -387,9 +446,8 @@ impl Render for SimulatorView {
                         );
 
                         let sun_angle = motion.sun_angle_rad.to_degrees() - 90.0;
-                        let ring_angle = motion.ring_angle_rad.to_degrees()
-                            - 90.0
-                            - f32::from(1 - gears.planet % 2) * 180.0 / f32::from(gears.ring);
+                        let ring_angle = motion.ring_angle_rad.to_degrees() - 90.0
+                            + gears.ring_phase_offset_degrees();
 
                         paint_ring(
                             window,
