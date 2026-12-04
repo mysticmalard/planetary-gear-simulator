@@ -1,12 +1,14 @@
+use std::time::{Duration, Instant};
+
 use gpui::{
     AppContext as _, Context, Entity, PathBuilder, Pixels, Point, Render, Rgba, Subscription,
-    Window, canvas, div, point, prelude::*, px, rgb,
+    Timer, Window, canvas, div, point, prelude::*, px, rgb,
 };
 use wgpui_components::slider::{Slider, SliderEvent, SliderState, SliderValue};
 
 use crate::{
     geometry::{self, Point2},
-    simulation::{GearPart, GearTeeth, SolveFor},
+    simulation::{GearMotion, GearPart, GearTeeth, ShaftSpeeds, SolveFor, SpeedSolveFor},
 };
 
 const SCENE_WIDTH: f32 = 620.0;
@@ -16,19 +18,28 @@ const MARK_RADIUS: f32 = 2.0;
 
 pub(crate) struct SimulatorView {
     gears: GearTeeth,
+    motion: GearMotion,
+    speeds: ShaftSpeeds,
     solve_for: SolveFor,
+    speed_solve_for: SpeedSolveFor,
     sun_slider: Entity<SliderState>,
     planet_slider: Entity<SliderState>,
     ring_slider: Entity<SliderState>,
+    sun_speed_slider: Entity<SliderState>,
+    carrier_speed_slider: Entity<SliderState>,
+    ring_speed_slider: Entity<SliderState>,
     subscriptions: Vec<Subscription>,
 }
 
 impl SimulatorView {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         let gears = GearTeeth::default();
-        Self {
+        let mut view = Self {
             gears,
+            motion: GearMotion::default(),
+            speeds: ShaftSpeeds::default(),
             solve_for: SolveFor::default(),
+            speed_solve_for: SpeedSolveFor::default(),
             sun_slider: cx.new(|_| {
                 SliderState::new()
                     .min(4.0)
@@ -50,8 +61,53 @@ impl SimulatorView {
                     .step(1.0)
                     .default_value(f32::from(gears.ring))
             }),
+            sun_speed_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(-20.0)
+                    .max(20.0)
+                    .step(0.1)
+                    .default_value(0.0)
+            }),
+            carrier_speed_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(-20.0)
+                    .max(20.0)
+                    .step(0.1)
+                    .default_value(0.0)
+            }),
+            ring_speed_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(-20.0)
+                    .max(20.0)
+                    .step(0.1)
+                    .default_value(0.0)
+            }),
             subscriptions: Vec::new(),
-        }
+        };
+        view.speeds
+            .update_derived_speed(gears, view.speed_solve_for);
+
+        cx.spawn(async move |this, cx| {
+            let mut last_tick = Instant::now();
+            loop {
+                Timer::after(Duration::from_millis(8)).await;
+                let now = Instant::now();
+                let elapsed = now.duration_since(last_tick).as_secs_f32();
+                last_tick = now;
+                if this
+                    .update(cx, |view, cx| {
+                        if view.motion.advance(view.speeds, elapsed) {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        view
     }
 
     fn subscribe_to_sliders(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -66,6 +122,39 @@ impl SimulatorView {
             |view, _, event: &SliderEvent, window, cx| {
                 if let SliderEvent::Change(SliderValue::Single(value)) = event {
                     view.update_tooth_count(GearPart::Sun, *value, window, cx);
+                }
+            },
+        ));
+
+        let sun_speed_slider = self.sun_speed_slider.clone();
+        self.subscriptions.push(cx.subscribe_in(
+            &sun_speed_slider,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                    view.update_manual_speed(SpeedSolveFor::Sun, *value, window, cx);
+                }
+            },
+        ));
+
+        let carrier_speed_slider = self.carrier_speed_slider.clone();
+        self.subscriptions.push(cx.subscribe_in(
+            &carrier_speed_slider,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                    view.update_manual_speed(SpeedSolveFor::Carrier, *value, window, cx);
+                }
+            },
+        ));
+
+        let ring_speed_slider = self.ring_speed_slider.clone();
+        self.subscriptions.push(cx.subscribe_in(
+            &ring_speed_slider,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                    view.update_manual_speed(SpeedSolveFor::Ring, *value, window, cx);
                 }
             },
         ));
@@ -102,13 +191,41 @@ impl SimulatorView {
     ) {
         self.gears
             .set_tooth_count(self.solve_for, gear, value.round() as u16);
+        self.speeds
+            .update_derived_speed(self.gears, self.speed_solve_for);
         self.sync_slider_values(window, cx);
+        self.sync_speed_slider_values(window, cx);
         cx.notify();
     }
 
     fn set_solve_for(&mut self, solve_for: SolveFor, window: &mut Window, cx: &mut Context<Self>) {
         self.solve_for = solve_for;
         self.sync_slider_values(window, cx);
+        cx.notify();
+    }
+
+    fn update_manual_speed(
+        &mut self,
+        shaft: SpeedSolveFor,
+        value: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.speeds
+            .set_manual_speed(self.gears, self.speed_solve_for, shaft, value);
+        self.sync_speed_slider_values(window, cx);
+        cx.notify();
+    }
+
+    fn set_speed_solve_for(
+        &mut self,
+        solve_for: SpeedSolveFor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.speed_solve_for = solve_for;
+        self.speeds.update_derived_speed(self.gears, solve_for);
+        self.sync_speed_slider_values(window, cx);
         cx.notify();
     }
 
@@ -123,6 +240,18 @@ impl SimulatorView {
             });
         }
     }
+
+    fn sync_speed_slider_values(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for (slider, value) in [
+            (&self.sun_speed_slider, self.speeds.sun_rps * 60.0),
+            (&self.carrier_speed_slider, self.speeds.carrier_rps * 60.0),
+            (&self.ring_speed_slider, self.speeds.ring_rps * 60.0),
+        ] {
+            slider.update(cx, |state, cx| {
+                state.set_value(value, window, cx);
+            });
+        }
+    }
 }
 
 impl Render for SimulatorView {
@@ -134,7 +263,12 @@ impl Render for SimulatorView {
         let ring_inner_outline = geometry::internal_gear_outline(gears.ring);
         let ring_outer_outline =
             geometry::circle_outline(geometry::pitch_radius(gears.ring) + RING_MARGIN, 128);
-        let planets = gears.planet_poses();
+        let motion = self.motion;
+        let planets = gears.planet_poses_at(
+            motion.sun_angle_rad,
+            motion.ring_angle_rad,
+            motion.carrier_angle_rad,
+        );
 
         let gear_summary = format!(
             "{} sun / {} planet / {} ring teeth, {} planets",
@@ -146,6 +280,8 @@ impl Render for SimulatorView {
             .flex_col()
             .gap_4()
             .w(px(270.0))
+            .h_full()
+            .overflow_y_scroll()
             .flex_shrink_0()
             .child(div().text_xl().child("Planetary Gear Simulator"))
             .child(div().text_sm().child("Solve for"))
@@ -188,7 +324,52 @@ impl Render for SimulatorView {
                 self.solve_for == SolveFor::Ring,
                 rgb(0x88ff88),
             ))
-            .child(div().text_sm().child(gear_summary));
+            .child(div().text_sm().child(gear_summary))
+            .child(div().text_sm().child("Manual shaft speeds (RPM)"))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(speed_solve_mode_button(
+                        "Sun",
+                        SpeedSolveFor::Sun,
+                        self.speed_solve_for,
+                        cx,
+                    ))
+                    .child(speed_solve_mode_button(
+                        "Carrier",
+                        SpeedSolveFor::Carrier,
+                        self.speed_solve_for,
+                        cx,
+                    ))
+                    .child(speed_solve_mode_button(
+                        "Ring",
+                        SpeedSolveFor::Ring,
+                        self.speed_solve_for,
+                        cx,
+                    )),
+            )
+            .child(manual_speed_slider(
+                "Sun speed",
+                self.speeds.sun_rps * 60.0,
+                &self.sun_speed_slider,
+                self.speed_solve_for == SpeedSolveFor::Sun,
+                rgb(0x44dddd),
+            ))
+            .child(manual_speed_slider(
+                "Carrier speed",
+                self.speeds.carrier_rps * 60.0,
+                &self.carrier_speed_slider,
+                self.speed_solve_for == SpeedSolveFor::Carrier,
+                rgb(0xff8888),
+            ))
+            .child(manual_speed_slider(
+                "Ring speed",
+                self.speeds.ring_rps * 60.0,
+                &self.ring_speed_slider,
+                self.speed_solve_for == SpeedSolveFor::Ring,
+                rgb(0x88ff88),
+            ));
 
         let scene = div()
             .flex()
@@ -205,9 +386,10 @@ impl Render for SimulatorView {
                             bounds.origin.y + bounds.size.height / 2.0,
                         );
 
-                        let sun_angle = -90.0;
-                        let ring_angle =
-                            -90.0 - f32::from(1 - gears.planet % 2) * 180.0 / f32::from(gears.ring);
+                        let sun_angle = motion.sun_angle_rad.to_degrees() - 90.0;
+                        let ring_angle = motion.ring_angle_rad.to_degrees()
+                            - 90.0
+                            - f32::from(1 - gears.planet % 2) * 180.0 / f32::from(gears.ring);
 
                         paint_ring(
                             window,
@@ -295,6 +477,36 @@ fn solve_mode_button(
         .child(label)
 }
 
+fn speed_solve_mode_button(
+    label: &'static str,
+    mode: SpeedSolveFor,
+    selected: SpeedSolveFor,
+    cx: &mut Context<SimulatorView>,
+) -> impl IntoElement {
+    div()
+        .id((
+            "speed-solve-for",
+            match mode {
+                SpeedSolveFor::Sun => 0_u32,
+                SpeedSolveFor::Carrier => 1,
+                SpeedSolveFor::Ring => 2,
+            },
+        ))
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(if mode == selected {
+            rgb(0x2563eb)
+        } else {
+            rgb(0x374151)
+        })
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.set_speed_solve_for(mode, window, cx);
+        }))
+        .child(label)
+}
+
 fn tooth_slider(
     label: &'static str,
     value: u16,
@@ -312,6 +524,34 @@ fn tooth_slider(
                 .justify_between()
                 .child(label)
                 .child(value.to_string()),
+        )
+        .child(
+            Slider::new(slider)
+                .w_full()
+                .h(px(28.0))
+                .bg(color)
+                .text_color(rgb(0xffffff))
+                .disabled(disabled),
+        )
+}
+
+fn manual_speed_slider(
+    label: &'static str,
+    value: f32,
+    slider: &Entity<SliderState>,
+    disabled: bool,
+    color: Rgba,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .child(label)
+                .child(format!("{value:.2} RPM")),
         )
         .child(
             Slider::new(slider)

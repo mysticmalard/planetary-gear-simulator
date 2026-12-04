@@ -2,6 +2,9 @@ use std::f32::consts::PI;
 
 use crate::geometry::Point2;
 
+const REVOLUTIONS_TO_RADIANS: f32 = 2.0 * PI;
+const FIXED_STEP_SECONDS: f32 = 1.0 / 120.0;
+
 #[derive(Clone, Copy)]
 pub(crate) struct GearTeeth {
     pub sun: u16,
@@ -29,6 +32,92 @@ pub(crate) enum GearPart {
     Sun,
     Planet,
     Ring,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SpeedSolveFor {
+    Sun,
+    #[default]
+    Carrier,
+    Ring,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ShaftSpeeds {
+    pub sun_rps: f32,
+    pub carrier_rps: f32,
+    pub ring_rps: f32,
+}
+
+impl ShaftSpeeds {
+    pub(crate) fn set_manual_speed(
+        &mut self,
+        gears: GearTeeth,
+        solve_for: SpeedSolveFor,
+        shaft: SpeedSolveFor,
+        revolutions_per_minute: f32,
+    ) {
+        if shaft == solve_for {
+            return;
+        }
+
+        let value = revolutions_per_minute.clamp(-20.0, 20.0) / 60.0;
+        match shaft {
+            SpeedSolveFor::Sun => self.sun_rps = value,
+            SpeedSolveFor::Carrier => self.carrier_rps = value,
+            SpeedSolveFor::Ring => self.ring_rps = value,
+        }
+        self.update_derived_speed(gears, solve_for);
+    }
+
+    pub(crate) fn update_derived_speed(&mut self, gears: GearTeeth, solve_for: SpeedSolveFor) {
+        let sun_teeth = f32::from(gears.sun);
+        let ring_teeth = f32::from(gears.ring);
+        let total_teeth = sun_teeth + ring_teeth;
+
+        match solve_for {
+            SpeedSolveFor::Sun => {
+                self.sun_rps =
+                    (total_teeth * self.carrier_rps - ring_teeth * self.ring_rps) / sun_teeth;
+            }
+            SpeedSolveFor::Carrier => {
+                self.carrier_rps =
+                    (sun_teeth * self.sun_rps + ring_teeth * self.ring_rps) / total_teeth;
+            }
+            SpeedSolveFor::Ring => {
+                self.ring_rps =
+                    (total_teeth * self.carrier_rps - sun_teeth * self.sun_rps) / ring_teeth;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GearMotion {
+    pub sun_angle_rad: f32,
+    pub carrier_angle_rad: f32,
+    pub ring_angle_rad: f32,
+    accumulator_seconds: f32,
+}
+
+impl GearMotion {
+    pub(crate) fn advance(&mut self, speeds: ShaftSpeeds, elapsed_seconds: f32) -> bool {
+        if !elapsed_seconds.is_finite() || elapsed_seconds <= 0.0 {
+            return false;
+        }
+
+        self.accumulator_seconds += elapsed_seconds.min(0.1);
+        let mut advanced = false;
+        while self.accumulator_seconds >= FIXED_STEP_SECONDS {
+            let step = FIXED_STEP_SECONDS * REVOLUTIONS_TO_RADIANS;
+            self.sun_angle_rad += speeds.sun_rps * step;
+            self.carrier_angle_rad += speeds.carrier_rps * step;
+            self.ring_angle_rad += speeds.ring_rps * step;
+            self.accumulator_seconds -= FIXED_STEP_SECONDS;
+            advanced = true;
+        }
+        advanced
+    }
 }
 
 impl Default for GearTeeth {
@@ -94,15 +183,21 @@ impl GearTeeth {
         }
     }
 
-    pub(crate) fn planet_poses(self) -> Vec<PlanetPose> {
+    pub(crate) fn planet_poses_at(
+        self,
+        sun_angle_rad: f32,
+        ring_angle_rad: f32,
+        carrier_angle_rad: f32,
+    ) -> Vec<PlanetPose> {
         let orbit_radius = crate::geometry::pitch_radius(self.sun + self.planet);
         let count = self.num_planets.max(1);
+        let sun_angle_deg = sun_angle_rad.to_degrees();
+        let ring_angle_deg = ring_angle_rad.to_degrees();
+        let carrier_angle_deg = carrier_angle_rad.to_degrees();
 
         (0..count)
             .map(|index| {
-                let mut position_deg = 360.0 * index as f32 / count as f32;
-                let sun_angle_deg = 0.0;
-                let ring_angle_deg = 0.0;
+                let mut position_deg = carrier_angle_deg + 360.0 * index as f32 / count as f32;
                 let sun_mesh_angle = f32::from(self.sun) * (position_deg - sun_angle_deg);
                 let ring_mesh_angle = f32::from(self.ring) * (ring_angle_deg - position_deg);
                 let offset = wrap_degrees(ring_mesh_angle - sun_mesh_angle)
@@ -156,7 +251,7 @@ mod tests {
 
     #[test]
     fn default_planets_are_evenly_spaced_on_the_pitch_orbit() {
-        let planets = GearTeeth::default().planet_poses();
+        let planets = GearTeeth::default().planet_poses_at(0.0, 0.0, 0.0);
         let orbit_radius = crate::geometry::pitch_radius(54);
 
         assert_eq!(planets.len(), 4);
@@ -201,5 +296,49 @@ mod tests {
         gears.set_tooth_count(SolveFor::Ring, GearPart::Planet, 50);
         assert!((12..=150).contains(&gears.ring));
         assert_eq!(gears.ring, gears.sun + 2 * gears.planet);
+    }
+
+    #[test]
+    fn manual_speed_modes_derive_the_selected_shaft() {
+        let gears = GearTeeth::default();
+        let mut speeds = ShaftSpeeds {
+            sun_rps: 4.0,
+            carrier_rps: 0.0,
+            ring_rps: -1.0,
+        };
+
+        speeds.update_derived_speed(gears, SpeedSolveFor::Carrier);
+        assert!((speeds.carrier_rps - (36.0 * 4.0 - 72.0) / 108.0).abs() < 0.0001);
+
+        speeds.set_manual_speed(gears, SpeedSolveFor::Sun, SpeedSolveFor::Ring, 2.0);
+        assert!(
+            (gears.sun as f32 * speeds.sun_rps + gears.ring as f32 * speeds.ring_rps
+                - (gears.sun + gears.ring) as f32 * speeds.carrier_rps)
+                .abs()
+                < 0.0001
+        );
+
+        speeds.set_manual_speed(gears, SpeedSolveFor::Ring, SpeedSolveFor::Sun, -3.0);
+        assert!(
+            (gears.sun as f32 * speeds.sun_rps + gears.ring as f32 * speeds.ring_rps
+                - (gears.sun + gears.ring) as f32 * speeds.carrier_rps)
+                .abs()
+                < 0.0001
+        );
+    }
+
+    #[test]
+    fn manual_speed_controls_clamp_inputs_and_fixed_step_motion_is_consistent() {
+        let gears = GearTeeth::default();
+        let mut speeds = ShaftSpeeds::default();
+        speeds.set_manual_speed(gears, SpeedSolveFor::Carrier, SpeedSolveFor::Sun, 25.0);
+        assert_eq!(speeds.sun_rps, 20.0 / 60.0);
+
+        let mut one_step = GearMotion::default();
+        let mut two_half_steps = GearMotion::default();
+        assert!(one_step.advance(speeds, FIXED_STEP_SECONDS));
+        assert!(!two_half_steps.advance(speeds, FIXED_STEP_SECONDS / 2.0));
+        assert!(two_half_steps.advance(speeds, FIXED_STEP_SECONDS / 2.0));
+        assert!((one_step.sun_angle_rad - two_half_steps.sun_angle_rad).abs() < 0.000001);
     }
 }
