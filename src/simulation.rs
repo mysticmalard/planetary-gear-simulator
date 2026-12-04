@@ -8,6 +8,12 @@ use crate::geometry::Point2;
 
 const REVOLUTIONS_TO_RADIANS: f32 = 2.0 * PI;
 const FIXED_STEP_SECONDS: f32 = 1.0 / 120.0;
+const MAX_MOTOR_VOLTAGE_V: f32 = 12.0;
+const SPEED_CONTROLLER_BANDWIDTH_RAD_S: f32 = 20.0;
+const SPEED_CONTROLLER_INTEGRAL_GAIN: f32 = 2.0;
+const STEEL_DENSITY_KG_M3: f32 = 7_850.0;
+const GEAR_FACE_WIDTH_M: f32 = 0.01;
+const CARRIER_PLATE_WIDTH_M: f32 = 0.002;
 
 #[derive(Clone, Copy)]
 pub(crate) struct GearTeeth {
@@ -46,6 +52,29 @@ pub(crate) enum SpeedSolveFor {
     Ring,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DriveMode {
+    #[default]
+    Manual,
+    Motors,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DriveShaft {
+    #[default]
+    Disconnected,
+    Sun,
+    Carrier,
+    Ring,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MotorControlMode {
+    #[default]
+    Voltage,
+    TargetSpeed,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ShaftSpeeds {
     pub sun_rps: f32,
@@ -54,6 +83,14 @@ pub(crate) struct ShaftSpeeds {
 }
 
 impl ShaftSpeeds {
+    fn angular_speeds(self) -> [f32; 3] {
+        [
+            self.sun_rps * REVOLUTIONS_TO_RADIANS,
+            self.carrier_rps * REVOLUTIONS_TO_RADIANS,
+            self.ring_rps * REVOLUTIONS_TO_RADIANS,
+        ]
+    }
+
     pub(crate) fn set_manual_speed(
         &mut self,
         gears: GearTeeth,
@@ -96,6 +133,221 @@ impl ShaftSpeeds {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DcMotor {
+    pub connection: DriveShaft,
+    pub enabled: bool,
+    pub control_mode: MotorControlMode,
+    pub voltage_v: f32,
+    pub applied_voltage_v: f32,
+    pub target_speed_rad_s: f32,
+    pub winding_resistance_ohm: f32,
+    pub motor_constant: f32,
+    pub rotor_inertia_kg_m2: f32,
+    pub current_a: f32,
+    pub torque_nm: f32,
+    speed_controller_integral_v: f32,
+}
+
+impl DcMotor {
+    pub(crate) fn back_emf_speed_rad_s(self) -> f32 {
+        (self.applied_voltage_v - self.current_a * self.winding_resistance_ohm)
+            / self.motor_constant
+    }
+
+    fn electrical_output_at_voltage(self, voltage_v: f32, shaft_speed_rad_s: f32) -> (f32, f32) {
+        if !self.enabled || self.connection == DriveShaft::Disconnected {
+            return (0.0, 0.0);
+        }
+
+        let current =
+            (voltage_v - self.motor_constant * shaft_speed_rad_s) / self.winding_resistance_ohm;
+        (current, self.motor_constant * current)
+    }
+
+    fn command_voltage(&mut self, shaft_speed_rad_s: f32, elapsed_seconds: f32) -> f32 {
+        if !self.enabled || self.connection == DriveShaft::Disconnected {
+            self.applied_voltage_v = 0.0;
+            self.speed_controller_integral_v = 0.0;
+            return 0.0;
+        }
+
+        let voltage = match self.control_mode {
+            MotorControlMode::Voltage => self.voltage_v,
+            MotorControlMode::TargetSpeed => {
+                // Feed-forward offsets back-EMF; PI correction handles speed error and load.
+                let speed_error = self.target_speed_rad_s - shaft_speed_rad_s;
+                let proportional_gain = self.motor_constant
+                    + self.winding_resistance_ohm
+                        * self.rotor_inertia_kg_m2
+                        * SPEED_CONTROLLER_BANDWIDTH_RAD_S
+                        / self.motor_constant;
+                let integral_gain = proportional_gain * SPEED_CONTROLLER_INTEGRAL_GAIN;
+                let integral_candidate = (self.speed_controller_integral_v
+                    + integral_gain * speed_error * elapsed_seconds)
+                    .clamp(-MAX_MOTOR_VOLTAGE_V, MAX_MOTOR_VOLTAGE_V);
+                let feed_forward_voltage = self.motor_constant * self.target_speed_rad_s;
+                let unsaturated_voltage =
+                    feed_forward_voltage + proportional_gain * speed_error + integral_candidate;
+
+                if (-MAX_MOTOR_VOLTAGE_V..=MAX_MOTOR_VOLTAGE_V).contains(&unsaturated_voltage)
+                    || (unsaturated_voltage > MAX_MOTOR_VOLTAGE_V && speed_error < 0.0)
+                    || (unsaturated_voltage < -MAX_MOTOR_VOLTAGE_V && speed_error > 0.0)
+                {
+                    self.speed_controller_integral_v = integral_candidate;
+                }
+
+                feed_forward_voltage
+                    + proportional_gain * speed_error
+                    + self.speed_controller_integral_v
+            }
+        }
+        .clamp(-MAX_MOTOR_VOLTAGE_V, MAX_MOTOR_VOLTAGE_V);
+        self.applied_voltage_v = voltage;
+        voltage
+    }
+
+    pub(crate) fn set_control_mode(&mut self, mode: MotorControlMode) {
+        if self.control_mode != mode {
+            self.control_mode = mode;
+            self.speed_controller_integral_v = 0.0;
+        }
+    }
+}
+
+impl Default for DcMotor {
+    fn default() -> Self {
+        Self {
+            connection: DriveShaft::Disconnected,
+            enabled: false,
+            control_mode: MotorControlMode::Voltage,
+            voltage_v: 12.0,
+            applied_voltage_v: 0.0,
+            target_speed_rad_s: 0.0,
+            winding_resistance_ohm: 2.0,
+            motor_constant: 0.05,
+            rotor_inertia_kg_m2: 0.0001,
+            current_a: 0.0,
+            torque_nm: 0.0,
+            speed_controller_integral_v: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MotorSystem {
+    pub motors: [DcMotor; 2],
+}
+
+impl Default for MotorSystem {
+    fn default() -> Self {
+        let mut first = DcMotor::default();
+        first.connection = DriveShaft::Sun;
+        first.enabled = true;
+        let mut second = DcMotor::default();
+        second.connection = DriveShaft::Carrier;
+        Self {
+            motors: [first, second],
+        }
+    }
+}
+
+impl MotorSystem {
+    fn advance_one_step(&mut self, gears: GearTeeth, speeds: &mut ShaftSpeeds) {
+        let shaft_speeds = speeds.angular_speeds();
+        let mut shaft_torques = [0.0; 3];
+        for motor in &mut self.motors {
+            let shaft_index = match motor.connection {
+                DriveShaft::Disconnected => None,
+                DriveShaft::Sun => Some(0),
+                DriveShaft::Carrier => Some(1),
+                DriveShaft::Ring => Some(2),
+            };
+            let Some(shaft_index) = shaft_index else {
+                motor.current_a = 0.0;
+                motor.torque_nm = 0.0;
+                motor.applied_voltage_v = 0.0;
+                motor.speed_controller_integral_v = 0.0;
+                continue;
+            };
+
+            let voltage = motor.command_voltage(shaft_speeds[shaft_index], FIXED_STEP_SECONDS);
+            let (current, torque) =
+                motor.electrical_output_at_voltage(voltage, shaft_speeds[shaft_index]);
+            motor.current_a = current;
+            motor.torque_nm = torque;
+            shaft_torques[shaft_index] += torque;
+        }
+
+        let sun_teeth = f32::from(gears.sun);
+        let ring_teeth = f32::from(gears.ring);
+        let total_teeth = sun_teeth + ring_teeth;
+        let carrier_weights = [sun_teeth / total_teeth, ring_teeth / total_teeth];
+        let orbit_radius_m = crate::geometry::pitch_radius(gears.sun + gears.planet) / 1_000.0;
+
+        let sun_inertia = solid_disk_inertia(
+            crate::geometry::pitch_radius(gears.sun) / 1_000.0,
+            GEAR_FACE_WIDTH_M,
+        );
+        let ring_pitch_radius_m = crate::geometry::pitch_radius(gears.ring) / 1_000.0;
+        let ring_inertia = annular_inertia(
+            ring_pitch_radius_m + 0.004,
+            ring_pitch_radius_m + 0.020,
+            GEAR_FACE_WIDTH_M,
+        );
+        let carrier_inertia = solid_disk_inertia(orbit_radius_m, CARRIER_PLATE_WIDTH_M);
+        let planet_radius_m = crate::geometry::pitch_radius(gears.planet) / 1_000.0;
+        let planet_mass = STEEL_DENSITY_KG_M3 * PI * planet_radius_m.powi(2) * GEAR_FACE_WIDTH_M;
+        let planet_spin_inertia = 0.5 * planet_mass * planet_radius_m.powi(2);
+        let planet_count = gears.num_planets.max(1) as f32;
+        let orbit_inertia = planet_count * planet_mass * orbit_radius_m.powi(2);
+        let ring_to_planet_ratio = ring_teeth / f32::from(gears.planet);
+        let planet_spin_weights = [
+            (1.0 - ring_to_planet_ratio) * carrier_weights[0],
+            (1.0 - ring_to_planet_ratio) * carrier_weights[1] + ring_to_planet_ratio,
+        ];
+
+        let mut mass_00 =
+            sun_inertia + (carrier_inertia + orbit_inertia) * carrier_weights[0].powi(2);
+        let mut mass_01 =
+            (carrier_inertia + orbit_inertia) * carrier_weights[0] * carrier_weights[1];
+        let mut mass_11 =
+            (carrier_inertia + orbit_inertia) * carrier_weights[1].powi(2) + ring_inertia;
+        mass_00 += planet_count * planet_spin_inertia * planet_spin_weights[0].powi(2);
+        mass_01 +=
+            planet_count * planet_spin_inertia * planet_spin_weights[0] * planet_spin_weights[1];
+        mass_11 += planet_count * planet_spin_inertia * planet_spin_weights[1].powi(2);
+
+        for motor in self.motors {
+            let weights = match motor.connection {
+                DriveShaft::Disconnected => None,
+                DriveShaft::Sun => Some([1.0, 0.0]),
+                DriveShaft::Carrier => Some(carrier_weights),
+                DriveShaft::Ring => Some([0.0, 1.0]),
+            };
+            if let Some([weight_0, weight_1]) = weights {
+                mass_00 += motor.rotor_inertia_kg_m2 * weight_0.powi(2);
+                mass_01 += motor.rotor_inertia_kg_m2 * weight_0 * weight_1;
+                mass_11 += motor.rotor_inertia_kg_m2 * weight_1.powi(2);
+            }
+        }
+
+        let torque_0 = shaft_torques[0] + shaft_torques[1] * carrier_weights[0];
+        let torque_1 = shaft_torques[2] + shaft_torques[1] * carrier_weights[1];
+        let determinant = mass_00 * mass_11 - mass_01.powi(2);
+        let acceleration_sun = (torque_0 * mass_11 - torque_1 * mass_01) / determinant;
+        let acceleration_ring = (torque_1 * mass_00 - torque_0 * mass_01) / determinant;
+
+        let mut updated = speeds.angular_speeds();
+        updated[0] += acceleration_sun * FIXED_STEP_SECONDS;
+        updated[2] += acceleration_ring * FIXED_STEP_SECONDS;
+        updated[1] = (sun_teeth * updated[0] + ring_teeth * updated[2]) / total_teeth;
+        speeds.sun_rps = updated[0] / REVOLUTIONS_TO_RADIANS;
+        speeds.carrier_rps = updated[1] / REVOLUTIONS_TO_RADIANS;
+        speeds.ring_rps = updated[2] / REVOLUTIONS_TO_RADIANS;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct GearMotion {
     pub sun_angle_rad: f32,
@@ -106,22 +358,59 @@ pub(crate) struct GearMotion {
 
 impl GearMotion {
     pub(crate) fn advance(&mut self, speeds: ShaftSpeeds, elapsed_seconds: f32) -> bool {
+        let steps = self.take_fixed_steps(elapsed_seconds);
+        for _ in 0..steps {
+            self.advance_angles(speeds);
+        }
+        steps > 0
+    }
+
+    pub(crate) fn advance_with_motors(
+        &mut self,
+        gears: GearTeeth,
+        speeds: &mut ShaftSpeeds,
+        motors: &mut MotorSystem,
+        elapsed_seconds: f32,
+    ) -> bool {
+        let steps = self.take_fixed_steps(elapsed_seconds);
+        for _ in 0..steps {
+            motors.advance_one_step(gears, speeds);
+            self.advance_angles(*speeds);
+        }
+        steps > 0
+    }
+
+    fn take_fixed_steps(&mut self, elapsed_seconds: f32) -> u32 {
         if !elapsed_seconds.is_finite() || elapsed_seconds <= 0.0 {
-            return false;
+            return 0;
         }
 
         self.accumulator_seconds += elapsed_seconds.min(0.1);
-        let mut advanced = false;
+        let mut steps = 0;
         while self.accumulator_seconds >= FIXED_STEP_SECONDS {
-            let step = FIXED_STEP_SECONDS * REVOLUTIONS_TO_RADIANS;
-            self.sun_angle_rad += speeds.sun_rps * step;
-            self.carrier_angle_rad += speeds.carrier_rps * step;
-            self.ring_angle_rad += speeds.ring_rps * step;
             self.accumulator_seconds -= FIXED_STEP_SECONDS;
-            advanced = true;
+            steps += 1;
         }
-        advanced
+        steps
     }
+
+    fn advance_angles(&mut self, speeds: ShaftSpeeds) {
+        let step = FIXED_STEP_SECONDS * REVOLUTIONS_TO_RADIANS;
+        self.sun_angle_rad += speeds.sun_rps * step;
+        self.carrier_angle_rad += speeds.carrier_rps * step;
+        self.ring_angle_rad += speeds.ring_rps * step;
+    }
+}
+
+fn solid_disk_inertia(radius_m: f32, width_m: f32) -> f32 {
+    let mass = STEEL_DENSITY_KG_M3 * PI * radius_m.powi(2) * width_m;
+    0.5 * mass * radius_m.powi(2)
+}
+
+fn annular_inertia(inner_radius_m: f32, outer_radius_m: f32, width_m: f32) -> f32 {
+    let mass =
+        STEEL_DENSITY_KG_M3 * PI * (outer_radius_m.powi(2) - inner_radius_m.powi(2)) * width_m;
+    0.5 * mass * (inner_radius_m.powi(2) + outer_radius_m.powi(2))
 }
 
 impl Default for GearTeeth {
@@ -391,5 +680,171 @@ mod tests {
         assert!(!two_half_steps.advance(speeds, FIXED_STEP_SECONDS / 2.0));
         assert!(two_half_steps.advance(speeds, FIXED_STEP_SECONDS / 2.0));
         assert!((one_step.sun_angle_rad - two_half_steps.sun_angle_rad).abs() < 0.000001);
+    }
+
+    #[test]
+    fn dc_motor_back_emf_reduces_current_at_no_load_speed() {
+        let motor = DcMotor {
+            connection: DriveShaft::Sun,
+            enabled: true,
+            ..DcMotor::default()
+        };
+        let (stall_current, stall_torque) =
+            motor.electrical_output_at_voltage(motor.voltage_v, 0.0);
+        assert!((stall_current - 6.0).abs() < 0.001);
+        assert!((stall_torque - 0.3).abs() < 0.001);
+
+        let (no_load_current, no_load_torque) =
+            motor.electrical_output_at_voltage(motor.voltage_v, 12.0 / 0.05);
+        assert!(no_load_current.abs() < 0.001);
+        assert!(no_load_torque.abs() < 0.001);
+
+        let (regenerative_current, _) = motor.electrical_output_at_voltage(motor.voltage_v, 300.0);
+        assert!(regenerative_current < 0.0);
+    }
+
+    #[test]
+    fn back_emf_speed_includes_winding_voltage_drop() {
+        let motor = DcMotor {
+            connection: DriveShaft::Sun,
+            enabled: true,
+            applied_voltage_v: 8.0,
+            winding_resistance_ohm: 2.0,
+            motor_constant: 0.05,
+            current_a: 2.0,
+            ..DcMotor::default()
+        };
+
+        assert!((motor.back_emf_speed_rad_s() - 80.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn target_speed_control_tracks_speed_and_stays_within_supply_voltage() {
+        let gears = GearTeeth::default();
+        let mut motion = GearMotion::default();
+        let mut speeds = ShaftSpeeds::default();
+        let mut motors = MotorSystem::default();
+        motors.motors[0].control_mode = MotorControlMode::TargetSpeed;
+
+        for target_speed_rad_s in [100.0, -100.0] {
+            motors.motors[0].target_speed_rad_s = target_speed_rad_s;
+            for _ in 0..120 * 30 {
+                assert!(motion.advance_with_motors(
+                    gears,
+                    &mut speeds,
+                    &mut motors,
+                    FIXED_STEP_SECONDS
+                ));
+            }
+
+            let actual_speed_rad_s = speeds.sun_rps * REVOLUTIONS_TO_RADIANS;
+            assert!(
+                (actual_speed_rad_s - target_speed_rad_s).abs() < 2.0,
+                "target {target_speed_rad_s} rad/s, actual {actual_speed_rad_s} rad/s, voltage {} V, current {} A, integral {} V",
+                motors.motors[0].applied_voltage_v,
+                motors.motors[0].current_a,
+                motors.motors[0].speed_controller_integral_v
+            );
+            assert!(motors.motors[0].applied_voltage_v.abs() <= MAX_MOTOR_VOLTAGE_V);
+            assert!(motors.motors[0].current_a.abs() < 0.1);
+            assert!(
+                (gears.sun as f32 * speeds.sun_rps + gears.ring as f32 * speeds.ring_rps
+                    - (gears.sun + gears.ring) as f32 * speeds.carrier_rps)
+                    .abs()
+                    < 0.001
+            );
+        }
+    }
+
+    #[test]
+    fn target_speed_controller_anti_windup_holds_voltage_at_supply_limit() {
+        let mut motor = DcMotor {
+            connection: DriveShaft::Sun,
+            enabled: true,
+            control_mode: MotorControlMode::TargetSpeed,
+            target_speed_rad_s: 1_000.0,
+            ..DcMotor::default()
+        };
+
+        for _ in 0..1_000 {
+            motor.command_voltage(0.0, FIXED_STEP_SECONDS);
+        }
+
+        assert_eq!(motor.applied_voltage_v, MAX_MOTOR_VOLTAGE_V);
+        assert_eq!(motor.speed_controller_integral_v, 0.0);
+    }
+
+    #[test]
+    fn connected_motors_accelerate_the_geartrain_without_breaking_its_constraint() {
+        let gears = GearTeeth::default();
+        let mut motion = GearMotion::default();
+        let mut speeds = ShaftSpeeds::default();
+        let mut motors = MotorSystem::default();
+
+        for _ in 0..120 {
+            assert!(motion.advance_with_motors(
+                gears,
+                &mut speeds,
+                &mut motors,
+                FIXED_STEP_SECONDS
+            ));
+        }
+
+        assert!(speeds.sun_rps > 0.0);
+        assert!(motion.sun_angle_rad > 0.0);
+        assert!(motors.motors[0].current_a > 0.0);
+        assert!(
+            (gears.sun as f32 * speeds.sun_rps + gears.ring as f32 * speeds.ring_rps
+                - (gears.sun + gears.ring) as f32 * speeds.carrier_rps)
+                .abs()
+                < 0.001
+        );
+    }
+
+    #[test]
+    fn connector_can_drive_each_gearbox_shaft() {
+        let gears = GearTeeth::default();
+        for shaft in [DriveShaft::Sun, DriveShaft::Carrier, DriveShaft::Ring] {
+            let mut speeds = ShaftSpeeds::default();
+            let mut motors = MotorSystem::default();
+            motors.motors[0].connection = shaft;
+            motors.motors[1].connection = DriveShaft::Disconnected;
+
+            motors.advance_one_step(gears, &mut speeds);
+
+            assert!(speeds.sun_rps != 0.0 || speeds.carrier_rps != 0.0 || speeds.ring_rps != 0.0);
+            assert!(motors.motors[0].current_a > 0.0);
+        }
+    }
+
+    #[test]
+    fn disconnected_motors_apply_no_torque() {
+        let gears = GearTeeth::default();
+        let mut speeds = ShaftSpeeds::default();
+        let mut motors = MotorSystem::default();
+        for motor in &mut motors.motors {
+            motor.connection = DriveShaft::Disconnected;
+            motor.applied_voltage_v = 7.0;
+            motor.speed_controller_integral_v = 2.0;
+        }
+
+        motors.advance_one_step(gears, &mut speeds);
+
+        assert_eq!(speeds.sun_rps, 0.0);
+        assert_eq!(speeds.carrier_rps, 0.0);
+        assert_eq!(speeds.ring_rps, 0.0);
+        assert!(motors.motors.iter().all(|motor| motor.current_a == 0.0));
+        assert!(
+            motors
+                .motors
+                .iter()
+                .all(|motor| motor.applied_voltage_v == 0.0)
+        );
+        assert!(
+            motors
+                .motors
+                .iter()
+                .all(|motor| motor.speed_controller_integral_v == 0.0)
+        );
     }
 }
