@@ -16,6 +16,7 @@ use crate::{
         DcMotor, DriveMode, DriveShaft, GearMotion, GearPart, GearTeeth, MotorControlMode,
         MotorSystem, ShaftSpeeds, SolveFor, SpeedSolveFor,
     },
+    vehicle::{GearboxArrangement, RaceVehicle},
 };
 
 const RING_MARGIN: f32 = 20.0;
@@ -31,12 +32,36 @@ enum MotorParameter {
     KineticFriction,
 }
 
+#[derive(Clone, Copy)]
+enum VehicleParameter {
+    Throttle,
+    Brake,
+    Mass,
+    PeakTorque,
+    PeakPower,
+    Redline,
+    DragArea,
+    DownforceArea,
+    RollingResistance,
+    TireGrip,
+    GeneratorTorque,
+    GeneratorPower,
+    TractionMotorTorque,
+    TractionMotorPower,
+    TractionMotorVoltage,
+    EnergyCapacity,
+}
+
 pub(crate) struct SimulatorView {
     gears: GearTeeth,
     motion: GearMotion,
     speeds: ShaftSpeeds,
     manual_speeds: ShaftSpeeds,
     motors: MotorSystem,
+    vehicle: RaceVehicle,
+    gearbox_arrangement: GearboxArrangement,
+    gearbox_options_expanded: bool,
+    vehicle_setup_expanded: bool,
     drive_mode: DriveMode,
     controls_scroll: ScrollHandle,
     solve_for: SolveFor,
@@ -55,6 +80,22 @@ pub(crate) struct SimulatorView {
     motor_constant_sliders: [Entity<SliderState>; 2],
     motor_static_friction_sliders: [Entity<SliderState>; 2],
     motor_kinetic_friction_sliders: [Entity<SliderState>; 2],
+    vehicle_throttle_slider: Entity<SliderState>,
+    vehicle_brake_slider: Entity<SliderState>,
+    vehicle_mass_slider: Entity<SliderState>,
+    vehicle_peak_torque_slider: Entity<SliderState>,
+    vehicle_peak_power_slider: Entity<SliderState>,
+    vehicle_redline_slider: Entity<SliderState>,
+    vehicle_drag_area_slider: Entity<SliderState>,
+    vehicle_downforce_area_slider: Entity<SliderState>,
+    vehicle_rolling_resistance_slider: Entity<SliderState>,
+    vehicle_tire_grip_slider: Entity<SliderState>,
+    vehicle_generator_torque_slider: Entity<SliderState>,
+    vehicle_generator_power_slider: Entity<SliderState>,
+    vehicle_traction_motor_torque_slider: Entity<SliderState>,
+    vehicle_traction_motor_power_slider: Entity<SliderState>,
+    vehicle_traction_motor_voltage_slider: Entity<SliderState>,
+    vehicle_energy_capacity_slider: Entity<SliderState>,
     subscriptions: Vec<Subscription>,
 }
 
@@ -68,6 +109,10 @@ impl SimulatorView {
             speeds: ShaftSpeeds::default(),
             manual_speeds: ShaftSpeeds::default(),
             motors,
+            vehicle: RaceVehicle::default(),
+            gearbox_arrangement: GearboxArrangement::default(),
+            gearbox_options_expanded: false,
+            vehicle_setup_expanded: false,
             drive_mode: DriveMode::Manual,
             controls_scroll: ScrollHandle::new(),
             solve_for: SolveFor::default(),
@@ -212,6 +257,118 @@ impl SimulatorView {
                         .default_value(0.01)
                 }),
             ],
+            vehicle_throttle_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(100.0)
+                    .step(1.0)
+                    .default_value(0.0)
+            }),
+            vehicle_brake_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(100.0)
+                    .step(1.0)
+                    .default_value(0.0)
+            }),
+            vehicle_mass_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(600.0)
+                    .max(1400.0)
+                    .step(10.0)
+                    .default_value(850.0)
+            }),
+            vehicle_peak_torque_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(300.0)
+                    .max(1200.0)
+                    .step(10.0)
+                    .default_value(800.0)
+            }),
+            vehicle_peak_power_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(300_000.0)
+                    .max(1_500_000.0)
+                    .step(10_000.0)
+                    .default_value(1_000_000.0)
+            }),
+            vehicle_redline_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(6_000.0)
+                    .max(18_000.0)
+                    .step(500.0)
+                    .default_value(15_000.0)
+            }),
+            vehicle_drag_area_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(0.5)
+                    .max(3.0)
+                    .step(0.1)
+                    .default_value(1.5)
+            }),
+            vehicle_downforce_area_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(10.0)
+                    .step(0.2)
+                    .default_value(5.0)
+            }),
+            vehicle_rolling_resistance_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(0.005)
+                    .max(0.03)
+                    .step(0.001)
+                    .default_value(0.015)
+            }),
+            vehicle_tire_grip_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(0.5)
+                    .max(3.0)
+                    .step(0.1)
+                    .default_value(1.5)
+            }),
+            vehicle_generator_torque_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(500.0)
+                    .step(10.0)
+                    .default_value(300.0)
+            }),
+            vehicle_generator_power_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(500_000.0)
+                    .step(10_000.0)
+                    .default_value(250_000.0)
+            }),
+            vehicle_traction_motor_torque_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(3_000.0)
+                    .step(50.0)
+                    .default_value(1_800.0)
+            }),
+            vehicle_traction_motor_power_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(1_000_000.0)
+                    .step(25_000.0)
+                    .default_value(500_000.0)
+            }),
+            vehicle_traction_motor_voltage_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(1_000.0)
+                    .step(25.0)
+                    .default_value(800.0)
+            }),
+            vehicle_energy_capacity_slider: cx.new(|_| {
+                SliderState::new()
+                    .min(500_000.0)
+                    .max(5_000_000.0)
+                    .step(100_000.0)
+                    .default_value(2_000_000.0)
+            }),
             subscriptions: Vec::new(),
         };
         view.manual_speeds
@@ -232,6 +389,13 @@ impl SimulatorView {
                                 view.gears,
                                 &mut view.speeds,
                                 &mut view.motors,
+                                elapsed,
+                            ),
+                            DriveMode::Vehicle => view.motion.advance_with_vehicle(
+                                view.gears,
+                                &mut view.speeds,
+                                &mut view.vehicle,
+                                view.gearbox_arrangement,
                                 elapsed,
                             ),
                         };
@@ -294,6 +458,63 @@ impl SimulatorView {
                     },
                 ));
             }
+        }
+
+        for (parameter, slider) in [
+            (VehicleParameter::Throttle, &self.vehicle_throttle_slider),
+            (VehicleParameter::Brake, &self.vehicle_brake_slider),
+            (VehicleParameter::Mass, &self.vehicle_mass_slider),
+            (
+                VehicleParameter::PeakTorque,
+                &self.vehicle_peak_torque_slider,
+            ),
+            (VehicleParameter::PeakPower, &self.vehicle_peak_power_slider),
+            (VehicleParameter::Redline, &self.vehicle_redline_slider),
+            (VehicleParameter::DragArea, &self.vehicle_drag_area_slider),
+            (
+                VehicleParameter::DownforceArea,
+                &self.vehicle_downforce_area_slider,
+            ),
+            (
+                VehicleParameter::RollingResistance,
+                &self.vehicle_rolling_resistance_slider,
+            ),
+            (VehicleParameter::TireGrip, &self.vehicle_tire_grip_slider),
+            (
+                VehicleParameter::GeneratorTorque,
+                &self.vehicle_generator_torque_slider,
+            ),
+            (
+                VehicleParameter::GeneratorPower,
+                &self.vehicle_generator_power_slider,
+            ),
+            (
+                VehicleParameter::TractionMotorTorque,
+                &self.vehicle_traction_motor_torque_slider,
+            ),
+            (
+                VehicleParameter::TractionMotorPower,
+                &self.vehicle_traction_motor_power_slider,
+            ),
+            (
+                VehicleParameter::TractionMotorVoltage,
+                &self.vehicle_traction_motor_voltage_slider,
+            ),
+            (
+                VehicleParameter::EnergyCapacity,
+                &self.vehicle_energy_capacity_slider,
+            ),
+        ] {
+            let slider = slider.clone();
+            self.subscriptions.push(cx.subscribe_in(
+                &slider,
+                window,
+                move |view, _, event: &SliderEvent, _, cx| {
+                    if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                        view.update_vehicle_parameter(parameter, *value, cx);
+                    }
+                },
+            ));
         }
 
         let sun_speed_slider = self.sun_speed_slider.clone();
@@ -466,6 +687,77 @@ impl SimulatorView {
         cx.notify();
     }
 
+    fn update_vehicle_parameter(
+        &mut self,
+        parameter: VehicleParameter,
+        value: f32,
+        cx: &mut Context<Self>,
+    ) {
+        match parameter {
+            VehicleParameter::Throttle => self.vehicle.throttle = value.clamp(0.0, 100.0) / 100.0,
+            VehicleParameter::Brake => self.vehicle.brake = value.clamp(0.0, 100.0) / 100.0,
+            VehicleParameter::Mass => self.vehicle.mass_kg = value.clamp(600.0, 1_400.0),
+            VehicleParameter::PeakTorque => {
+                self.vehicle.peak_engine_torque_nm = value.clamp(300.0, 1_200.0)
+            }
+            VehicleParameter::PeakPower => {
+                self.vehicle.peak_engine_power_w = value.clamp(300_000.0, 1_500_000.0)
+            }
+            VehicleParameter::Redline => {
+                self.vehicle.engine_redline_rpm = value.clamp(6_000.0, 18_000.0)
+            }
+            VehicleParameter::DragArea => self.vehicle.drag_area_m2 = value.clamp(0.5, 3.0),
+            VehicleParameter::DownforceArea => {
+                self.vehicle.downforce_area_m2 = value.clamp(0.0, 10.0)
+            }
+            VehicleParameter::RollingResistance => {
+                self.vehicle.rolling_resistance_coefficient = value.clamp(0.005, 0.03)
+            }
+            VehicleParameter::TireGrip => {
+                self.vehicle.tire_friction_coefficient = value.clamp(0.5, 3.0)
+            }
+            VehicleParameter::GeneratorTorque => {
+                self.vehicle.generator_max_torque_nm = value.clamp(0.0, 500.0)
+            }
+            VehicleParameter::GeneratorPower => {
+                self.vehicle.generator_max_power_w = value.clamp(0.0, 500_000.0)
+            }
+            VehicleParameter::TractionMotorTorque => {
+                self.vehicle.traction_motor_max_torque_nm = value.clamp(0.0, 3_000.0)
+            }
+            VehicleParameter::TractionMotorPower => {
+                self.vehicle.traction_motor_max_power_w = value.clamp(0.0, 1_000_000.0)
+            }
+            VehicleParameter::TractionMotorVoltage => {
+                self.vehicle.traction_motor_max_voltage_v = value.clamp(0.0, 1_000.0)
+            }
+            VehicleParameter::EnergyCapacity => {
+                self.vehicle.generator_energy_capacity_j = value.clamp(500_000.0, 5_000_000.0);
+                self.vehicle.generator_energy_j = self
+                    .vehicle
+                    .generator_energy_j
+                    .min(self.vehicle.generator_energy_capacity_j);
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_gearbox_arrangement(&mut self, arrangement: GearboxArrangement, cx: &mut Context<Self>) {
+        self.gearbox_arrangement = arrangement;
+        self.gearbox_options_expanded = false;
+        cx.notify();
+    }
+
+    fn toggle_gearbox_options(&mut self, cx: &mut Context<Self>) {
+        self.gearbox_options_expanded = !self.gearbox_options_expanded;
+        cx.notify();
+    }
+
+    fn toggle_vehicle_setup(&mut self, cx: &mut Context<Self>) {
+        self.vehicle_setup_expanded = !self.vehicle_setup_expanded;
+        cx.notify();
+    }
+
     fn set_motor_control_mode(
         &mut self,
         index: usize,
@@ -562,6 +854,85 @@ impl SimulatorView {
             );
         }
     }
+
+    fn sync_vehicle_slider_values(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for (slider, value, step) in [
+            (
+                &self.vehicle_throttle_slider,
+                self.vehicle.throttle * 100.0,
+                1.0,
+            ),
+            (&self.vehicle_brake_slider, self.vehicle.brake * 100.0, 1.0),
+            (&self.vehicle_mass_slider, self.vehicle.mass_kg, 10.0),
+            (
+                &self.vehicle_peak_torque_slider,
+                self.vehicle.peak_engine_torque_nm,
+                10.0,
+            ),
+            (
+                &self.vehicle_peak_power_slider,
+                self.vehicle.peak_engine_power_w,
+                10_000.0,
+            ),
+            (
+                &self.vehicle_redline_slider,
+                self.vehicle.engine_redline_rpm,
+                500.0,
+            ),
+            (
+                &self.vehicle_drag_area_slider,
+                self.vehicle.drag_area_m2,
+                0.1,
+            ),
+            (
+                &self.vehicle_downforce_area_slider,
+                self.vehicle.downforce_area_m2,
+                0.2,
+            ),
+            (
+                &self.vehicle_rolling_resistance_slider,
+                self.vehicle.rolling_resistance_coefficient,
+                0.001,
+            ),
+            (
+                &self.vehicle_tire_grip_slider,
+                self.vehicle.tire_friction_coefficient,
+                0.1,
+            ),
+            (
+                &self.vehicle_generator_torque_slider,
+                self.vehicle.generator_max_torque_nm,
+                10.0,
+            ),
+            (
+                &self.vehicle_generator_power_slider,
+                self.vehicle.generator_max_power_w,
+                10_000.0,
+            ),
+            (
+                &self.vehicle_traction_motor_torque_slider,
+                self.vehicle.traction_motor_max_torque_nm,
+                50.0,
+            ),
+            (
+                &self.vehicle_traction_motor_power_slider,
+                self.vehicle.traction_motor_max_power_w,
+                25_000.0,
+            ),
+            (
+                &self.vehicle_traction_motor_voltage_slider,
+                self.vehicle.traction_motor_max_voltage_v,
+                25.0,
+            ),
+            (
+                &self.vehicle_energy_capacity_slider,
+                self.vehicle.generator_energy_capacity_j,
+                100_000.0,
+            ),
+        ] {
+            sync_motor_slider_value(slider, value, step, window, cx);
+        }
+    }
 }
 
 fn sync_motor_slider_value(
@@ -587,6 +958,7 @@ impl Render for SimulatorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.subscribe_to_sliders(window, cx);
         self.sync_motor_slider_values(window, cx);
+        self.sync_vehicle_slider_values(window, cx);
         let gears = self.gears;
         let sun_outline = geometry::external_gear_outline(gears.sun);
         let planet_outline = geometry::external_gear_outline(gears.planet);
@@ -797,6 +1169,12 @@ impl Render for SimulatorView {
                     DriveMode::Motors,
                     self.drive_mode,
                     cx,
+                ))
+                .child(drive_mode_button(
+                    "Vehicle",
+                    DriveMode::Vehicle,
+                    self.drive_mode,
+                    cx,
                 )),
         );
         match self.drive_mode {
@@ -817,6 +1195,13 @@ impl Render for SimulatorView {
                     "DC motors with back-EMF and shaft friction; no inductance or external load.",
                 ));
                 controls = controls.child(motor_controls);
+            }
+            DriveMode::Vehicle => {
+                controls = controls.child(div().text_sm().child("Vehicle powertrain"));
+                controls = controls.child(div().text_xs().child(
+                    "Longitudinal race-car model with a planetary power split, tire grip, aero, and regenerative braking.",
+                ));
+                controls = controls.child(vehicle_control_panel(self, cx));
             }
         }
         controls = controls.child(
@@ -1159,6 +1544,231 @@ fn motor_control_panel(
             false,
         ))
         .child(div().text_xs().child(control_result))
+}
+
+fn vehicle_control_panel(
+    view: &SimulatorView,
+    cx: &mut Context<SimulatorView>,
+) -> impl IntoElement {
+    let vehicle = view.vehicle;
+    let energy_percent = if vehicle.generator_energy_capacity_j > 0.0 {
+        vehicle.generator_energy_j / vehicle.generator_energy_capacity_j * 100.0
+    } else {
+        0.0
+    };
+    let arrangement = div()
+        .id("gearbox-arrangement-toggle")
+        .flex()
+        .justify_between()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(rgb(0x374151))
+        .on_click(cx.listener(|view, _, _, cx| view.toggle_gearbox_options(cx)))
+        .child(view.gearbox_arrangement.label())
+        .child(if view.gearbox_options_expanded {
+            "v"
+        } else {
+            ">"
+        });
+
+    let mut controls = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_2()
+        .rounded_md()
+        .bg(rgb(0x273449))
+        .child(div().text_xs().child("Engine / wheels / MG1 shafts"))
+        .child(arrangement);
+    if view.gearbox_options_expanded {
+        for option in GearboxArrangement::ALL {
+            controls = controls.child(
+                div()
+                    .id(("gearbox-arrangement-option", option as u32))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if option == view.gearbox_arrangement {
+                        rgb(0x2563eb)
+                    } else {
+                        rgb(0x374151)
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_gearbox_arrangement(option, cx);
+                    }))
+                    .child(option.label()),
+            );
+        }
+    }
+
+    controls = controls
+        .child(vehicle_parameter_slider(
+            "Accelerator",
+            format!("{:.0}%", vehicle.throttle * 100.0),
+            &view.vehicle_throttle_slider,
+            rgb(0x22c55e),
+        ))
+        .child(vehicle_parameter_slider(
+            "Brake",
+            format!("{:.0}%", vehicle.brake * 100.0),
+            &view.vehicle_brake_slider,
+            rgb(0xef4444),
+        ));
+
+    let setup_toggle = div()
+        .id("vehicle-setup-toggle")
+        .flex()
+        .justify_between()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(rgb(0x374151))
+        .on_click(cx.listener(|view, _, _, cx| view.toggle_vehicle_setup(cx)))
+        .child("Vehicle setup")
+        .child(if view.vehicle_setup_expanded {
+            "v"
+        } else {
+            ">"
+        });
+    controls = controls.child(setup_toggle);
+    if view.vehicle_setup_expanded {
+        controls = controls
+            .child(vehicle_parameter_slider(
+                "Vehicle mass",
+                format!("{:.0} kg", vehicle.mass_kg),
+                &view.vehicle_mass_slider,
+                rgb(0x60a5fa),
+            ))
+            .child(vehicle_parameter_slider(
+                "Peak engine torque",
+                format!("{:.0} Nm", vehicle.peak_engine_torque_nm),
+                &view.vehicle_peak_torque_slider,
+                rgb(0xf97316),
+            ))
+            .child(vehicle_parameter_slider(
+                "Peak engine power",
+                format!("{:.0} kW", vehicle.peak_engine_power_w / 1_000.0),
+                &view.vehicle_peak_power_slider,
+                rgb(0xf97316),
+            ))
+            .child(vehicle_parameter_slider(
+                "Engine redline",
+                format!("{:.0} RPM", vehicle.engine_redline_rpm),
+                &view.vehicle_redline_slider,
+                rgb(0xf97316),
+            ))
+            .child(vehicle_parameter_slider(
+                "Tire grip",
+                format!("{:.2} mu", vehicle.tire_friction_coefficient),
+                &view.vehicle_tire_grip_slider,
+                rgb(0xa3e635),
+            ))
+            .child(vehicle_parameter_slider(
+                "Aerodynamic drag area",
+                format!("{:.2} m2", vehicle.drag_area_m2),
+                &view.vehicle_drag_area_slider,
+                rgb(0x38bdf8),
+            ))
+            .child(vehicle_parameter_slider(
+                "Downforce area",
+                format!("{:.2} m2", vehicle.downforce_area_m2),
+                &view.vehicle_downforce_area_slider,
+                rgb(0x38bdf8),
+            ))
+            .child(vehicle_parameter_slider(
+                "Rolling resistance",
+                format!("{:.3}", vehicle.rolling_resistance_coefficient),
+                &view.vehicle_rolling_resistance_slider,
+                rgb(0x94a3b8),
+            ))
+            .child(vehicle_parameter_slider(
+                "MG1 generator torque",
+                format!("{:.0} Nm", vehicle.generator_max_torque_nm),
+                &view.vehicle_generator_torque_slider,
+                rgb(0xc084fc),
+            ))
+            .child(vehicle_parameter_slider(
+                "MG1 generator power",
+                format!("{:.0} kW", vehicle.generator_max_power_w / 1_000.0),
+                &view.vehicle_generator_power_slider,
+                rgb(0xc084fc),
+            ))
+            .child(vehicle_parameter_slider(
+                "MG2 drive torque",
+                format!("{:.0} Nm", vehicle.traction_motor_max_torque_nm),
+                &view.vehicle_traction_motor_torque_slider,
+                rgb(0x22c55e),
+            ))
+            .child(vehicle_parameter_slider(
+                "MG2 drive power",
+                format!("{:.0} kW", vehicle.traction_motor_max_power_w / 1_000.0),
+                &view.vehicle_traction_motor_power_slider,
+                rgb(0x22c55e),
+            ))
+            .child(vehicle_parameter_slider(
+                "MG2 maximum voltage",
+                format!("{:.0} V", vehicle.traction_motor_max_voltage_v),
+                &view.vehicle_traction_motor_voltage_slider,
+                rgb(0x22c55e),
+            ))
+            .child(vehicle_parameter_slider(
+                "Energy store capacity",
+                format!(
+                    "{:.1} MJ",
+                    vehicle.generator_energy_capacity_j / 1_000_000.0
+                ),
+                &view.vehicle_energy_capacity_slider,
+                rgb(0xc084fc),
+            ));
+    }
+
+    controls
+        .child(div().text_xs().child(format!(
+            "{:.1} km/h | {:.0} RPM engine | {:.0} kW engine",
+            vehicle.speed_m_s * 3.6,
+            vehicle.engine_rpm,
+            vehicle.engine_power_w / 1_000.0
+        )))
+        .child(div().text_xs().child(format!(
+            "MG1 {:+.0} kW | MG2 {:+.0} kW | energy {:.0}% | tire force {:.0} N",
+            vehicle.generator_power_w / 1_000.0,
+            vehicle.traction_motor_power_w / 1_000.0,
+            energy_percent,
+            vehicle.tire_force_n
+        )))
+        .child(div().text_xs().child(format!(
+            "Acceleration {:.2} m/s2 | distance {:.0} m",
+            vehicle.acceleration_m_s2, vehicle.distance_m
+        )))
+        .child(
+            div()
+                .text_xs()
+                .child("MG1 power-split and wheel-connected MG2; longitudinal model only."),
+        )
+}
+
+fn vehicle_parameter_slider(
+    label: &'static str,
+    value: String,
+    slider: &Entity<SliderState>,
+    color: Rgba,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().flex().justify_between().child(label).child(value))
+        .child(
+            Slider::new(slider)
+                .w_full()
+                .h(px(24.0))
+                .bg(color)
+                .text_color(rgb(0xffffff)),
+        )
 }
 
 fn motor_target_reset_button(

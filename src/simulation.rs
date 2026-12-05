@@ -5,6 +5,7 @@
 use std::f32::consts::PI;
 
 use crate::geometry::Point2;
+use crate::vehicle::{GearboxArrangement, RaceVehicle};
 
 const REVOLUTIONS_TO_RADIANS: f32 = 2.0 * PI;
 const FIXED_STEP_SECONDS: f32 = 1.0 / 120.0;
@@ -58,6 +59,7 @@ pub(crate) enum DriveMode {
     #[default]
     Manual,
     Motors,
+    Vehicle,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,7 +86,7 @@ pub(crate) struct ShaftSpeeds {
 }
 
 impl ShaftSpeeds {
-    fn angular_speeds(self) -> [f32; 3] {
+    pub(crate) fn angular_speeds(self) -> [f32; 3] {
         [
             self.sun_rps * REVOLUTIONS_TO_RADIANS,
             self.carrier_rps * REVOLUTIONS_TO_RADIANS,
@@ -287,40 +289,7 @@ impl MotorSystem {
         let ring_teeth = f32::from(gears.ring);
         let total_teeth = sun_teeth + ring_teeth;
         let carrier_weights = [sun_teeth / total_teeth, ring_teeth / total_teeth];
-        let orbit_radius_m = crate::geometry::pitch_radius(gears.sun + gears.planet) / 1_000.0;
-
-        let sun_inertia = solid_disk_inertia(
-            crate::geometry::pitch_radius(gears.sun) / 1_000.0,
-            GEAR_FACE_WIDTH_M,
-        );
-        let ring_pitch_radius_m = crate::geometry::pitch_radius(gears.ring) / 1_000.0;
-        let ring_inertia = annular_inertia(
-            ring_pitch_radius_m + 0.004,
-            ring_pitch_radius_m + 0.020,
-            GEAR_FACE_WIDTH_M,
-        );
-        let carrier_inertia = solid_disk_inertia(orbit_radius_m, CARRIER_PLATE_WIDTH_M);
-        let planet_radius_m = crate::geometry::pitch_radius(gears.planet) / 1_000.0;
-        let planet_mass = STEEL_DENSITY_KG_M3 * PI * planet_radius_m.powi(2) * GEAR_FACE_WIDTH_M;
-        let planet_spin_inertia = 0.5 * planet_mass * planet_radius_m.powi(2);
-        let planet_count = gears.num_planets.max(1) as f32;
-        let orbit_inertia = planet_count * planet_mass * orbit_radius_m.powi(2);
-        let ring_to_planet_ratio = ring_teeth / f32::from(gears.planet);
-        let planet_spin_weights = [
-            (1.0 - ring_to_planet_ratio) * carrier_weights[0],
-            (1.0 - ring_to_planet_ratio) * carrier_weights[1] + ring_to_planet_ratio,
-        ];
-
-        let mut mass_00 =
-            sun_inertia + (carrier_inertia + orbit_inertia) * carrier_weights[0].powi(2);
-        let mut mass_01 =
-            (carrier_inertia + orbit_inertia) * carrier_weights[0] * carrier_weights[1];
-        let mut mass_11 =
-            (carrier_inertia + orbit_inertia) * carrier_weights[1].powi(2) + ring_inertia;
-        mass_00 += planet_count * planet_spin_inertia * planet_spin_weights[0].powi(2);
-        mass_01 +=
-            planet_count * planet_spin_inertia * planet_spin_weights[0] * planet_spin_weights[1];
-        mass_11 += planet_count * planet_spin_inertia * planet_spin_weights[1].powi(2);
+        let [mut mass_00, mut mass_01, mut mass_11] = planetary_mass_matrix(gears);
 
         for motor in self.motors {
             let weights = match motor.connection {
@@ -394,6 +363,44 @@ impl MotorSystem {
         speeds.carrier_rps = updated[1] / REVOLUTIONS_TO_RADIANS;
         speeds.ring_rps = updated[2] / REVOLUTIONS_TO_RADIANS;
     }
+}
+
+pub(crate) fn planetary_mass_matrix(gears: GearTeeth) -> [f32; 3] {
+    let sun_teeth = f32::from(gears.sun);
+    let ring_teeth = f32::from(gears.ring);
+    let total_teeth = sun_teeth + ring_teeth;
+    let carrier_weights = [sun_teeth / total_teeth, ring_teeth / total_teeth];
+    let orbit_radius_m = crate::geometry::pitch_radius(gears.sun + gears.planet) / 1_000.0;
+
+    let sun_inertia = solid_disk_inertia(
+        crate::geometry::pitch_radius(gears.sun) / 1_000.0,
+        GEAR_FACE_WIDTH_M,
+    );
+    let ring_pitch_radius_m = crate::geometry::pitch_radius(gears.ring) / 1_000.0;
+    let ring_inertia = annular_inertia(
+        ring_pitch_radius_m + 0.004,
+        ring_pitch_radius_m + 0.020,
+        GEAR_FACE_WIDTH_M,
+    );
+    let carrier_inertia = solid_disk_inertia(orbit_radius_m, CARRIER_PLATE_WIDTH_M);
+    let planet_radius_m = crate::geometry::pitch_radius(gears.planet) / 1_000.0;
+    let planet_mass = STEEL_DENSITY_KG_M3 * PI * planet_radius_m.powi(2) * GEAR_FACE_WIDTH_M;
+    let planet_spin_inertia = 0.5 * planet_mass * planet_radius_m.powi(2);
+    let planet_count = gears.num_planets.max(1) as f32;
+    let orbit_inertia = planet_count * planet_mass * orbit_radius_m.powi(2);
+    let ring_to_planet_ratio = ring_teeth / f32::from(gears.planet);
+    let planet_spin_weights = [
+        (1.0 - ring_to_planet_ratio) * carrier_weights[0],
+        (1.0 - ring_to_planet_ratio) * carrier_weights[1] + ring_to_planet_ratio,
+    ];
+
+    let mut mass_00 = sun_inertia + (carrier_inertia + orbit_inertia) * carrier_weights[0].powi(2);
+    let mut mass_01 = (carrier_inertia + orbit_inertia) * carrier_weights[0] * carrier_weights[1];
+    let mut mass_11 = (carrier_inertia + orbit_inertia) * carrier_weights[1].powi(2) + ring_inertia;
+    mass_00 += planet_count * planet_spin_inertia * planet_spin_weights[0].powi(2);
+    mass_01 += planet_count * planet_spin_inertia * planet_spin_weights[0] * planet_spin_weights[1];
+    mass_11 += planet_count * planet_spin_inertia * planet_spin_weights[1].powi(2);
+    [mass_00, mass_01, mass_11]
 }
 
 fn solve_with_static_friction(
@@ -532,6 +539,22 @@ impl GearMotion {
         let steps = self.take_fixed_steps(elapsed_seconds);
         for _ in 0..steps {
             self.advance_angles(speeds);
+        }
+        steps > 0
+    }
+
+    pub(crate) fn advance_with_vehicle(
+        &mut self,
+        gears: GearTeeth,
+        speeds: &mut ShaftSpeeds,
+        vehicle: &mut RaceVehicle,
+        arrangement: GearboxArrangement,
+        elapsed_seconds: f32,
+    ) -> bool {
+        let steps = self.take_fixed_steps(elapsed_seconds);
+        for _ in 0..steps {
+            vehicle.advance_one_step(gears, speeds, arrangement, FIXED_STEP_SECONDS);
+            self.advance_angles(*speeds);
         }
         steps > 0
     }

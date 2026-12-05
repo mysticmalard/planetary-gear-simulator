@@ -4,6 +4,7 @@
 mod geometry;
 mod simulation;
 mod ui;
+mod vehicle;
 
 use gpui::{App, AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
 
