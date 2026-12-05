@@ -80,6 +80,76 @@ impl GearboxArrangement {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NissanArrangement {
+    #[default]
+    SunTractionCarrierWheelsRingFlywheel,
+    SunTractionRingWheelsCarrierFlywheel,
+    RingTractionCarrierWheelsSunFlywheel,
+    RingTractionSunWheelsCarrierFlywheel,
+    CarrierTractionSunWheelsRingFlywheel,
+    CarrierTractionRingWheelsSunFlywheel,
+}
+
+impl NissanArrangement {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::SunTractionCarrierWheelsRingFlywheel,
+        Self::SunTractionRingWheelsCarrierFlywheel,
+        Self::RingTractionCarrierWheelsSunFlywheel,
+        Self::RingTractionSunWheelsCarrierFlywheel,
+        Self::CarrierTractionSunWheelsRingFlywheel,
+        Self::CarrierTractionRingWheelsSunFlywheel,
+    ];
+
+    fn roles(self) -> (DriveShaft, DriveShaft, DriveShaft) {
+        match self {
+            Self::SunTractionCarrierWheelsRingFlywheel => {
+                (DriveShaft::Sun, DriveShaft::Carrier, DriveShaft::Ring)
+            }
+            Self::SunTractionRingWheelsCarrierFlywheel => {
+                (DriveShaft::Sun, DriveShaft::Ring, DriveShaft::Carrier)
+            }
+            Self::RingTractionCarrierWheelsSunFlywheel => {
+                (DriveShaft::Ring, DriveShaft::Carrier, DriveShaft::Sun)
+            }
+            Self::RingTractionSunWheelsCarrierFlywheel => {
+                (DriveShaft::Ring, DriveShaft::Sun, DriveShaft::Carrier)
+            }
+            Self::CarrierTractionSunWheelsRingFlywheel => {
+                (DriveShaft::Carrier, DriveShaft::Sun, DriveShaft::Ring)
+            }
+            Self::CarrierTractionRingWheelsSunFlywheel => {
+                (DriveShaft::Carrier, DriveShaft::Ring, DriveShaft::Sun)
+            }
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        let (traction, wheels, flywheel) = self.roles();
+        match (traction, wheels, flywheel) {
+            (DriveShaft::Sun, DriveShaft::Carrier, DriveShaft::Ring) => {
+                "Traction Sun / Wheels Carrier / Flywheel Ring"
+            }
+            (DriveShaft::Sun, DriveShaft::Ring, DriveShaft::Carrier) => {
+                "Traction Sun / Wheels Ring / Flywheel Carrier"
+            }
+            (DriveShaft::Ring, DriveShaft::Carrier, DriveShaft::Sun) => {
+                "Traction Ring / Wheels Carrier / Flywheel Sun"
+            }
+            (DriveShaft::Ring, DriveShaft::Sun, DriveShaft::Carrier) => {
+                "Traction Ring / Wheels Sun / Flywheel Carrier"
+            }
+            (DriveShaft::Carrier, DriveShaft::Sun, DriveShaft::Ring) => {
+                "Traction Carrier / Wheels Sun / Flywheel Ring"
+            }
+            (DriveShaft::Carrier, DriveShaft::Ring, DriveShaft::Sun) => {
+                "Traction Carrier / Wheels Ring / Flywheel Sun"
+            }
+            _ => unreachable!("Nissan arrangements assign each shaft exactly once"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RaceVehicle {
     pub throttle: f32,
@@ -481,6 +551,299 @@ impl RaceVehicle {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NissanDrivetrain {
+    pub throttle: f32,
+    pub brake: f32,
+    pub speed_m_s: f32,
+    pub distance_m: f32,
+    pub acceleration_m_s2: f32,
+    pub mass_kg: f32,
+    pub wheel_radius_m: f32,
+    pub drag_area_m2: f32,
+    pub downforce_area_m2: f32,
+    pub rolling_resistance_coefficient: f32,
+    pub tire_friction_coefficient: f32,
+    pub traction_motor_inertia_kg_m2: f32,
+    pub wheel_inertia_kg_m2: f32,
+    pub flywheel_inertia_kg_m2: f32,
+    pub traction_motor_max_torque_nm: f32,
+    pub traction_motor_max_power_w: f32,
+    pub flywheel_motor_max_torque_nm: f32,
+    pub flywheel_motor_max_power_w: f32,
+    pub battery_capacity_j: f32,
+    pub battery_energy_j: f32,
+    pub battery_efficiency: f32,
+    pub flywheel_capacity_j: f32,
+    pub flywheel_energy_j: f32,
+    pub battery_power_w: f32,
+    pub traction_motor_power_w: f32,
+    pub flywheel_motor_power_w: f32,
+    pub traction_motor_rpm: f32,
+    pub flywheel_motor_rpm: f32,
+    pub tire_force_n: f32,
+}
+
+impl Default for NissanDrivetrain {
+    fn default() -> Self {
+        let battery_capacity_j = 54_000.0 * 3_600.0;
+        Self {
+            throttle: 0.0,
+            brake: 0.0,
+            speed_m_s: 0.0,
+            distance_m: 0.0,
+            acceleration_m_s2: 0.0,
+            mass_kg: 850.0,
+            wheel_radius_m: 0.33,
+            drag_area_m2: 1.5,
+            downforce_area_m2: 5.0,
+            rolling_resistance_coefficient: 0.015,
+            tire_friction_coefficient: 1.5,
+            traction_motor_inertia_kg_m2: 0.12,
+            wheel_inertia_kg_m2: 2.2,
+            flywheel_inertia_kg_m2: 0.02,
+            traction_motor_max_torque_nm: 500.0,
+            traction_motor_max_power_w: 250_000.0,
+            flywheel_motor_max_torque_nm: 1_000.0,
+            flywheel_motor_max_power_w: 250_000.0,
+            battery_capacity_j,
+            battery_energy_j: battery_capacity_j * 0.5,
+            battery_efficiency: 0.9,
+            flywheel_capacity_j: 1_000_000.0,
+            flywheel_energy_j: 0.0,
+            battery_power_w: 0.0,
+            traction_motor_power_w: 0.0,
+            flywheel_motor_power_w: 0.0,
+            traction_motor_rpm: 0.0,
+            flywheel_motor_rpm: 0.0,
+            tire_force_n: 0.0,
+        }
+    }
+}
+
+impl NissanDrivetrain {
+    pub(crate) fn advance_one_step(
+        &mut self,
+        gears: GearTeeth,
+        speeds: &mut ShaftSpeeds,
+        arrangement: NissanArrangement,
+        dt_seconds: f32,
+    ) {
+        let (traction_shaft, wheel_shaft, flywheel_shaft) = arrangement.roles();
+        let traction_weights =
+            generalized_shaft_weights(traction_shaft, wheel_shaft, flywheel_shaft, gears);
+        let wheel_weights =
+            generalized_shaft_weights(wheel_shaft, wheel_shaft, flywheel_shaft, gears);
+        let flywheel_weights =
+            generalized_shaft_weights(flywheel_shaft, wheel_shaft, flywheel_shaft, gears);
+        let coordinates = [
+            shaft_speed_rad_s(*speeds, wheel_shaft),
+            shaft_speed_rad_s(*speeds, flywheel_shaft),
+        ];
+
+        let [base_mass_00, base_mass_01, base_mass_11] = planetary_mass_matrix(gears);
+        let sun_weights =
+            generalized_shaft_weights(DriveShaft::Sun, wheel_shaft, flywheel_shaft, gears);
+        let ring_weights =
+            generalized_shaft_weights(DriveShaft::Ring, wheel_shaft, flywheel_shaft, gears);
+        let base_mass = [[base_mass_00, base_mass_01], [base_mass_01, base_mass_11]];
+        let base_coordinates = [
+            [sun_weights[0], ring_weights[0]],
+            [sun_weights[1], ring_weights[1]],
+        ];
+        let mut mass_matrix = [
+            [
+                quadratic_mass(base_coordinates[0], base_mass, base_coordinates[0]),
+                quadratic_mass(base_coordinates[0], base_mass, base_coordinates[1]),
+            ],
+            [0.0; 2],
+        ];
+        mass_matrix[1][0] = mass_matrix[0][1];
+        mass_matrix[1][1] = quadratic_mass(base_coordinates[1], base_mass, base_coordinates[1]);
+        add_inertia(
+            &mut mass_matrix,
+            traction_weights,
+            self.traction_motor_inertia_kg_m2,
+        );
+        add_inertia(&mut mass_matrix, wheel_weights, self.wheel_inertia_kg_m2);
+        add_inertia(
+            &mut mass_matrix,
+            flywheel_weights,
+            self.flywheel_inertia_kg_m2,
+        );
+
+        let inverse_mass = inverse_mass_matrix(mass_matrix);
+        let traction_speed = dot(traction_weights, coordinates);
+        let flywheel_speed = dot(flywheel_weights, coordinates);
+        let wheel_forward_sign = traction_weights[0].signum();
+        let flywheel_reaction_per_traction = -(inverse_mass[1][0] * traction_weights[0]
+            + inverse_mass[1][1] * traction_weights[1])
+            / inverse_mass[1][1];
+        let constrained_traction_weights = [
+            traction_weights[0],
+            traction_weights[1] + flywheel_reaction_per_traction,
+        ];
+        let traction_wheel_gain = dot(
+            [1.0, 0.0],
+            multiply(inverse_mass, constrained_traction_weights),
+        ) * wheel_forward_sign;
+        let flywheel_wheel_gain =
+            dot([1.0, 0.0], multiply(inverse_mass, flywheel_weights)) * wheel_forward_sign;
+        let throttle = self.throttle * (1.0 - self.brake);
+        let mut traction_torque = 0.0;
+        let mut flywheel_torque = 0.0;
+
+        if throttle > 0.0 {
+            let flywheel_direction = flywheel_wheel_gain.signum();
+            let flywheel_can_assist = self.flywheel_energy_j > 1_000.0
+                && flywheel_direction != 0.0
+                && flywheel_direction * flywheel_speed < 0.0;
+            if flywheel_can_assist {
+                let power_limit = self.flywheel_energy_j / dt_seconds;
+                let torque_limit = self
+                    .flywheel_motor_max_torque_nm
+                    .min(self.flywheel_motor_max_power_w / flywheel_speed.abs().max(1.0))
+                    .min(power_limit / flywheel_speed.abs().max(1.0));
+                flywheel_torque = flywheel_direction * torque_limit * throttle;
+            } else if traction_wheel_gain != 0.0 {
+                let battery_power_limit = (self.battery_energy_j * self.battery_efficiency
+                    / dt_seconds)
+                    .min(self.traction_motor_max_power_w);
+                let torque_limit = self
+                    .traction_motor_max_torque_nm
+                    .min(battery_power_limit / traction_speed.abs().max(1.0));
+                traction_torque = traction_wheel_gain.signum() * torque_limit * throttle;
+                let flywheel_torque_limit = self
+                    .flywheel_motor_max_torque_nm
+                    .min(self.flywheel_motor_max_power_w / flywheel_speed.abs().max(1.0));
+                flywheel_torque = (flywheel_reaction_per_traction * traction_torque)
+                    .clamp(-flywheel_torque_limit, flywheel_torque_limit);
+            }
+        } else if self.brake > 0.0 && traction_wheel_gain != 0.0 {
+            let battery_room_power = ((self.battery_capacity_j - self.battery_energy_j)
+                / (self.battery_efficiency * dt_seconds))
+                .max(0.0);
+            let regen_power_limit = 250_000.0_f32.min(battery_room_power);
+            let torque_limit = self
+                .traction_motor_max_torque_nm
+                .min(regen_power_limit / traction_speed.abs().max(1.0));
+            let regen_direction = -traction_wheel_gain.signum();
+            if regen_direction * traction_speed < 0.0 {
+                traction_torque = regen_direction * torque_limit * self.brake;
+            }
+        }
+
+        let wheel_speed = coordinates[0] * wheel_forward_sign;
+        let slip_speed = wheel_speed * self.wheel_radius_m - self.speed_m_s;
+        let downforce_n = 0.5 * AIR_DENSITY_KG_M3 * self.downforce_area_m2 * self.speed_m_s.powi(2);
+        let normal_force_n = self.mass_kg * GRAVITY_M_S2 + downforce_n;
+        let tire_limit_n = self.tire_friction_coefficient * normal_force_n;
+        let drag_force =
+            0.5 * AIR_DENSITY_KG_M3 * self.drag_area_m2 * self.speed_m_s * self.speed_m_s.abs();
+        let rolling_force = if self.speed_m_s.abs() > 0.01 {
+            self.rolling_resistance_coefficient * normal_force_n * self.speed_m_s.signum()
+        } else {
+            0.0
+        };
+        let brake_direction = if wheel_speed.abs() > 0.0001 {
+            wheel_speed.signum()
+        } else {
+            self.speed_m_s.signum()
+        };
+        let wheel_brake_torque =
+            -MAX_BRAKE_TORQUE_NM * self.brake * brake_direction * wheel_forward_sign;
+        let road_load_force = drag_force + rolling_force;
+        let generalized_torques_without_tire = [
+            traction_weights[0] * traction_torque
+                + flywheel_weights[0] * flywheel_torque
+                + wheel_brake_torque,
+            traction_weights[1] * traction_torque + flywheel_weights[1] * flywheel_torque,
+        ];
+        let free_acceleration = multiply(inverse_mass, generalized_torques_without_tire);
+        let slip_without_tire = slip_speed
+            + (wheel_forward_sign * free_acceleration[0] * self.wheel_radius_m
+                + road_load_force / self.mass_kg)
+                * dt_seconds;
+        let tire_force = (TIRE_LONGITUDINAL_STIFFNESS_N_PER_M_S * slip_without_tire
+            / (1.0
+                + TIRE_LONGITUDINAL_STIFFNESS_N_PER_M_S
+                    * dt_seconds
+                    * (inverse_mass[0][0] * self.wheel_radius_m.powi(2) + 1.0 / self.mass_kg)))
+            .clamp(-tire_limit_n, tire_limit_n);
+        let generalized_torques = [
+            generalized_torques_without_tire[0]
+                - tire_force * self.wheel_radius_m * wheel_forward_sign,
+            generalized_torques_without_tire[1],
+        ];
+        let acceleration = multiply(inverse_mass, generalized_torques);
+        let mut next_coordinates = [
+            coordinates[0] + acceleration[0] * dt_seconds,
+            coordinates[1] + acceleration[1] * dt_seconds,
+        ];
+
+        let maximum_flywheel_speed =
+            (2.0 * self.flywheel_capacity_j / self.flywheel_inertia_kg_m2).sqrt();
+        let flywheel_speed_after = dot(flywheel_weights, next_coordinates);
+        if flywheel_speed_after.abs() > maximum_flywheel_speed {
+            let target_speed = maximum_flywheel_speed * flywheel_speed_after.signum();
+            let correction = target_speed - flywheel_speed_after;
+            next_coordinates[0] += correction * flywheel_weights[0];
+            next_coordinates[1] += correction * flywheel_weights[1];
+        }
+        if flywheel_torque != 0.0 {
+            let limited_speed = dot(flywheel_weights, next_coordinates);
+            if flywheel_speed * limited_speed < 0.0 {
+                let correction = -limited_speed;
+                next_coordinates[0] += correction * flywheel_weights[0];
+                next_coordinates[1] += correction * flywheel_weights[1];
+            }
+        }
+
+        let next_base_speeds = [
+            dot(sun_weights, next_coordinates),
+            dot(ring_weights, next_coordinates),
+        ];
+        let sun_rps = next_base_speeds[0] / TAU;
+        let ring_rps = next_base_speeds[1] / TAU;
+        speeds.sun_rps = sun_rps;
+        speeds.ring_rps = ring_rps;
+        speeds.carrier_rps = (f32::from(gears.sun) * sun_rps + f32::from(gears.ring) * ring_rps)
+            / f32::from(gears.sun + gears.ring);
+
+        let next_speed =
+            self.speed_m_s + (tire_force - road_load_force) / self.mass_kg * dt_seconds;
+        self.distance_m += (self.speed_m_s + next_speed) * 0.5 * dt_seconds;
+        self.acceleration_m_s2 = (tire_force - road_load_force) / self.mass_kg;
+        self.speed_m_s = next_speed;
+        let traction_speed_average = dot(
+            traction_weights,
+            [
+                (coordinates[0] + next_coordinates[0]) * 0.5,
+                (coordinates[1] + next_coordinates[1]) * 0.5,
+            ],
+        );
+        let traction_power = traction_torque * traction_speed_average;
+        let battery_power = if traction_power >= 0.0 {
+            traction_power / self.battery_efficiency
+        } else {
+            traction_power * self.battery_efficiency
+        };
+        self.battery_power_w = battery_power;
+        self.battery_energy_j = (self.battery_energy_j - battery_power * dt_seconds)
+            .clamp(0.0, self.battery_capacity_j);
+        self.flywheel_motor_power_w = flywheel_torque * flywheel_speed;
+        self.traction_motor_power_w = traction_power;
+        self.traction_motor_rpm = dot(traction_weights, next_coordinates).abs() * 60.0 / TAU;
+        self.flywheel_motor_rpm = dot(flywheel_weights, next_coordinates) * 60.0 / TAU;
+        self.flywheel_energy_j = rotational_kinetic_energy(
+            self.flywheel_inertia_kg_m2,
+            dot(flywheel_weights, next_coordinates),
+        )
+        .min(self.flywheel_capacity_j);
+        self.tire_force_n = tire_force;
+    }
+}
+
 fn rotational_kinetic_energy(inertia_kg_m2: f32, angular_speed_rad_s: f32) -> f32 {
     0.5 * inertia_kg_m2 * angular_speed_rad_s.powi(2)
 }
@@ -761,5 +1124,126 @@ mod tests {
         vehicle.generator_power_w = -90_000.0;
         vehicle.traction_motor_power_w = 40_500.0;
         assert!((vehicle.battery_power_w() - (-36_000.0)).abs() < 0.001);
+    }
+
+    #[test]
+    fn nissan_planetary_arrangements_preserve_gear_kinematics() {
+        let gears = GearTeeth::default();
+        for arrangement in NissanArrangement::ALL {
+            let mut drivetrain = NissanDrivetrain::default();
+            drivetrain.throttle = 1.0;
+            let mut speeds = ShaftSpeeds::default();
+            drivetrain.advance_one_step(gears, &mut speeds, arrangement, 1.0 / 120.0);
+
+            assert!(
+                (f32::from(gears.sun) * speeds.sun_rps + f32::from(gears.ring) * speeds.ring_rps
+                    - f32::from(gears.sun + gears.ring) * speeds.carrier_rps)
+                    .abs()
+                    < 0.001
+            );
+            assert!(drivetrain.battery_energy_j >= 0.0);
+            assert!(drivetrain.battery_energy_j <= drivetrain.battery_capacity_j);
+            assert!(drivetrain.flywheel_energy_j >= 0.0);
+            assert!(drivetrain.flywheel_energy_j <= drivetrain.flywheel_capacity_j);
+        }
+    }
+
+    #[test]
+    fn nissan_traction_motor_accelerates_from_a_standstill_in_each_layout() {
+        let gears = GearTeeth::default();
+        for arrangement in NissanArrangement::ALL {
+            let mut drivetrain = NissanDrivetrain::default();
+            drivetrain.throttle = 1.0;
+            let mut speeds = ShaftSpeeds::default();
+
+            for _ in 0..120 * 3 {
+                drivetrain.advance_one_step(gears, &mut speeds, arrangement, 1.0 / 120.0);
+            }
+
+            assert!(
+                drivetrain.speed_m_s > 1.0,
+                "{} only reached {:.2} m/s",
+                arrangement.label(),
+                drivetrain.speed_m_s
+            );
+            assert!(
+                drivetrain.traction_motor_power_w <= drivetrain.traction_motor_max_power_w * 1.01
+            );
+            assert!(drivetrain.battery_energy_j < drivetrain.battery_capacity_j * 0.5);
+            assert!(drivetrain.flywheel_energy_j <= drivetrain.flywheel_capacity_j);
+        }
+    }
+
+    #[test]
+    fn nissan_deploys_available_flywheel_energy_before_battery_power() {
+        let gears = GearTeeth::default();
+        let arrangement = NissanArrangement::SunTractionCarrierWheelsRingFlywheel;
+        let mut drivetrain = NissanDrivetrain::default();
+        drivetrain.throttle = 1.0;
+        let mut speeds = ShaftSpeeds {
+            ring_rps: -1_000.0 / TAU,
+            ..ShaftSpeeds::default()
+        };
+        speeds.sun_rps = -f32::from(gears.ring) * speeds.ring_rps / f32::from(gears.sun);
+        drivetrain.flywheel_energy_j =
+            rotational_kinetic_energy(drivetrain.flywheel_inertia_kg_m2, speeds.ring_rps * TAU);
+        let battery_before = drivetrain.battery_energy_j;
+        let flywheel_before = drivetrain.flywheel_energy_j;
+
+        drivetrain.advance_one_step(gears, &mut speeds, arrangement, 1.0 / 120.0);
+
+        assert!(drivetrain.flywheel_motor_power_w < 0.0);
+        assert_eq!(drivetrain.battery_power_w, 0.0);
+        assert!(drivetrain.flywheel_energy_j < flywheel_before);
+        assert_eq!(drivetrain.battery_energy_j, battery_before);
+        assert!(drivetrain.speed_m_s > 0.0);
+    }
+
+    #[test]
+    fn nissan_battery_regeneration_is_capped_and_flywheel_energy_is_bounded() {
+        let gears = GearTeeth::default();
+        let arrangement = NissanArrangement::SunTractionCarrierWheelsRingFlywheel;
+        let mut drivetrain = NissanDrivetrain::default();
+        drivetrain.speed_m_s = 20.0;
+        drivetrain.brake = 1.0;
+        let mut speeds = ShaftSpeeds {
+            carrier_rps: drivetrain.speed_m_s / drivetrain.wheel_radius_m / TAU,
+            ring_rps: -100.0 / TAU,
+            ..ShaftSpeeds::default()
+        };
+        let sun_rps = (f32::from(gears.sun + gears.ring) * speeds.carrier_rps
+            - f32::from(gears.ring) * speeds.ring_rps)
+            / f32::from(gears.sun);
+        speeds.sun_rps = sun_rps;
+        let flywheel_before =
+            rotational_kinetic_energy(drivetrain.flywheel_inertia_kg_m2, speeds.ring_rps * TAU);
+        let vehicle_speed_before = drivetrain.speed_m_s;
+
+        drivetrain.advance_one_step(gears, &mut speeds, arrangement, 1.0 / 120.0);
+
+        assert!(drivetrain.speed_m_s < vehicle_speed_before);
+        assert!(drivetrain.battery_power_w >= -250_000.0);
+        assert!(drivetrain.battery_energy_j <= drivetrain.battery_capacity_j);
+        assert!(drivetrain.flywheel_energy_j <= drivetrain.flywheel_capacity_j);
+        assert!(drivetrain.flywheel_energy_j >= 0.0);
+        assert!(drivetrain.flywheel_energy_j > flywheel_before);
+    }
+
+    #[test]
+    fn nissan_flywheel_speed_governor_enforces_capacity() {
+        let gears = GearTeeth::default();
+        let arrangement = NissanArrangement::SunTractionCarrierWheelsRingFlywheel;
+        let mut drivetrain = NissanDrivetrain::default();
+        let maximum_speed =
+            (2.0 * drivetrain.flywheel_capacity_j / drivetrain.flywheel_inertia_kg_m2).sqrt();
+        let mut speeds = ShaftSpeeds {
+            ring_rps: maximum_speed * 2.0 / TAU,
+            ..ShaftSpeeds::default()
+        };
+
+        drivetrain.advance_one_step(gears, &mut speeds, arrangement, 1.0 / 120.0);
+
+        assert!((drivetrain.flywheel_energy_j - drivetrain.flywheel_capacity_j).abs() < 0.1);
+        assert!(drivetrain.flywheel_motor_rpm.abs() <= maximum_speed * 60.0 / TAU + 0.1);
     }
 }

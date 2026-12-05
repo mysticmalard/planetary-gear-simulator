@@ -17,7 +17,7 @@ use crate::{
         DcMotor, DriveMode, DriveShaft, GearMotion, GearPart, GearTeeth, MotorControlMode,
         MotorSystem, ShaftSpeeds, SolveFor, SpeedSolveFor,
     },
-    vehicle::{GearboxArrangement, RaceVehicle},
+    vehicle::{GearboxArrangement, NissanArrangement, NissanDrivetrain, RaceVehicle},
 };
 
 const RING_MARGIN: f32 = 20.0;
@@ -129,9 +129,12 @@ pub(crate) struct SimulatorView {
     motors: MotorSystem,
     vehicle: RaceVehicle,
     gearbox_arrangement: GearboxArrangement,
+    nissan: NissanDrivetrain,
+    nissan_arrangement: NissanArrangement,
     focus_handle: FocusHandle,
     vehicle_keyboard_controls: VehicleKeyboardControls,
     gearbox_options_expanded: bool,
+    nissan_options_expanded: bool,
     vehicle_setup_expanded: bool,
     drive_mode: DriveMode,
     controls_scroll: ScrollHandle,
@@ -184,9 +187,12 @@ impl SimulatorView {
             motors,
             vehicle: RaceVehicle::default(),
             gearbox_arrangement: GearboxArrangement::default(),
+            nissan: NissanDrivetrain::default(),
+            nissan_arrangement: NissanArrangement::default(),
             focus_handle,
             vehicle_keyboard_controls: VehicleKeyboardControls::default(),
             gearbox_options_expanded: false,
+            nissan_options_expanded: false,
             vehicle_setup_expanded: false,
             drive_mode: DriveMode::Manual,
             controls_scroll: ScrollHandle::new(),
@@ -473,6 +479,13 @@ impl SimulatorView {
                                 view.gearbox_arrangement,
                                 elapsed,
                             ),
+                            DriveMode::Nissan => view.motion.advance_with_nissan(
+                                view.gears,
+                                &mut view.speeds,
+                                &mut view.nissan,
+                                view.nissan_arrangement,
+                                elapsed,
+                            ),
                         };
                         if advanced {
                             cx.notify();
@@ -716,13 +729,17 @@ impl SimulatorView {
     }
 
     fn set_drive_mode(&mut self, mode: DriveMode, window: &mut Window, cx: &mut Context<Self>) {
-        if self.drive_mode == DriveMode::Vehicle && mode != DriveMode::Vehicle {
+        if matches!(self.drive_mode, DriveMode::Vehicle | DriveMode::Nissan)
+            && self.drive_mode != mode
+        {
             self.reset_vehicle_keyboard_controls(window, cx);
         }
         self.drive_mode = mode;
         if mode == DriveMode::Manual {
             self.speeds = self.manual_speeds;
             self.sync_speed_slider_values(window, cx);
+        } else if matches!(mode, DriveMode::Vehicle | DriveMode::Nissan) {
+            self.sync_vehicle_slider_values(window, cx);
         }
         cx.notify();
     }
@@ -734,15 +751,24 @@ impl SimulatorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.drive_mode != DriveMode::Vehicle {
+        if !matches!(self.drive_mode, DriveMode::Vehicle | DriveMode::Nissan) {
             return false;
         }
         let Some(key) = VehicleControlKey::from_key(key) else {
             return false;
         };
         if self.vehicle_keyboard_controls.set_pressed(key, pressed) {
-            (self.vehicle.throttle, self.vehicle.brake) =
-                self.vehicle_keyboard_controls.control_values();
+            let (throttle, brake) = self.vehicle_keyboard_controls.control_values();
+            match self.drive_mode {
+                DriveMode::Nissan => {
+                    self.nissan.throttle = throttle;
+                    self.nissan.brake = brake;
+                }
+                _ => {
+                    self.vehicle.throttle = throttle;
+                    self.vehicle.brake = brake;
+                }
+            }
             self.sync_vehicle_slider_values(window, cx);
             cx.notify();
         }
@@ -755,6 +781,8 @@ impl SimulatorView {
         if was_active {
             self.vehicle.throttle = 0.0;
             self.vehicle.brake = 0.0;
+            self.nissan.throttle = 0.0;
+            self.nissan.brake = 0.0;
             self.sync_vehicle_slider_values(window, cx);
             cx.notify();
         }
@@ -812,8 +840,14 @@ impl SimulatorView {
         cx: &mut Context<Self>,
     ) {
         match parameter {
-            VehicleParameter::Throttle => self.vehicle.throttle = value.clamp(0.0, 100.0) / 100.0,
-            VehicleParameter::Brake => self.vehicle.brake = value.clamp(0.0, 100.0) / 100.0,
+            VehicleParameter::Throttle => match self.drive_mode {
+                DriveMode::Nissan => self.nissan.throttle = value.clamp(0.0, 100.0) / 100.0,
+                _ => self.vehicle.throttle = value.clamp(0.0, 100.0) / 100.0,
+            },
+            VehicleParameter::Brake => match self.drive_mode {
+                DriveMode::Nissan => self.nissan.brake = value.clamp(0.0, 100.0) / 100.0,
+                _ => self.vehicle.brake = value.clamp(0.0, 100.0) / 100.0,
+            },
             VehicleParameter::Mass => self.vehicle.mass_kg = value.clamp(600.0, 1_400.0),
             VehicleParameter::PeakTorque => {
                 self.vehicle.peak_engine_torque_nm = value.clamp(300.0, 1_200.0)
@@ -868,6 +902,17 @@ impl SimulatorView {
 
     fn toggle_gearbox_options(&mut self, cx: &mut Context<Self>) {
         self.gearbox_options_expanded = !self.gearbox_options_expanded;
+        cx.notify();
+    }
+
+    fn set_nissan_arrangement(&mut self, arrangement: NissanArrangement, cx: &mut Context<Self>) {
+        self.nissan_arrangement = arrangement;
+        self.nissan_options_expanded = false;
+        cx.notify();
+    }
+
+    fn toggle_nissan_options(&mut self, cx: &mut Context<Self>) {
+        self.nissan_options_expanded = !self.nissan_options_expanded;
         cx.notify();
     }
 
@@ -974,13 +1019,14 @@ impl SimulatorView {
     }
 
     fn sync_vehicle_slider_values(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let (throttle, brake) = if self.drive_mode == DriveMode::Nissan {
+            (self.nissan.throttle, self.nissan.brake)
+        } else {
+            (self.vehicle.throttle, self.vehicle.brake)
+        };
         for (slider, value, step) in [
-            (
-                &self.vehicle_throttle_slider,
-                self.vehicle.throttle * 100.0,
-                1.0,
-            ),
-            (&self.vehicle_brake_slider, self.vehicle.brake * 100.0, 1.0),
+            (&self.vehicle_throttle_slider, throttle * 100.0, 1.0),
+            (&self.vehicle_brake_slider, brake * 100.0, 1.0),
             (&self.vehicle_mass_slider, self.vehicle.mass_kg, 10.0),
             (
                 &self.vehicle_peak_torque_slider,
@@ -1293,6 +1339,12 @@ impl Render for SimulatorView {
                     DriveMode::Vehicle,
                     self.drive_mode,
                     cx,
+                ))
+                .child(drive_mode_button(
+                    "Nissan FE",
+                    DriveMode::Nissan,
+                    self.drive_mode,
+                    cx,
                 )),
         );
         match self.drive_mode {
@@ -1320,6 +1372,14 @@ impl Render for SimulatorView {
                     "Longitudinal race-car model with a planetary power split, tire grip, aero, and regenerative braking.",
                 ));
                 controls = controls.child(vehicle_control_panel(self, cx));
+            }
+            DriveMode::Nissan => {
+                controls =
+                    controls.child(div().text_sm().child("Nissan Formula E (2019-inspired)"));
+                controls = controls.child(div().text_xs().child(
+                    "Two always-connected planetary inputs: battery traction motor and kinetic flywheel motor. Illustrative model, not factory specifications.",
+                ));
+                controls = controls.child(nissan_control_panel(self, cx));
             }
         }
         controls = controls.child(
@@ -1383,15 +1443,23 @@ impl Render for SimulatorView {
             },
         );
         let mut scene = div().flex().flex_col().flex_1();
-        if self.drive_mode == DriveMode::Vehicle {
-            scene = scene
-                .child(gear_canvas.flex_1().w_full())
-                .child(vehicle_telemetry_hud(self.vehicle));
-        } else {
-            scene = scene
-                .justify_center()
-                .items_center()
-                .child(gear_canvas.size_full());
+        match self.drive_mode {
+            DriveMode::Vehicle => {
+                scene = scene
+                    .child(gear_canvas.flex_1().w_full())
+                    .child(vehicle_telemetry_hud(self.vehicle));
+            }
+            DriveMode::Nissan => {
+                scene = scene
+                    .child(gear_canvas.flex_1().w_full())
+                    .child(nissan_telemetry_hud(self.nissan));
+            }
+            _ => {
+                scene = scene
+                    .justify_center()
+                    .items_center()
+                    .child(gear_canvas.size_full());
+            }
         }
 
         div()
@@ -1463,7 +1531,7 @@ fn drive_mode_button(
 ) -> impl IntoElement {
     div()
         .id(label)
-        .px_3()
+        .px_2()
         .py_2()
         .rounded_md()
         .cursor_pointer()
@@ -1885,6 +1953,92 @@ fn vehicle_control_panel(
         )
 }
 
+fn nissan_control_panel(view: &SimulatorView, cx: &mut Context<SimulatorView>) -> impl IntoElement {
+    let nissan = view.nissan;
+    let arrangement = div()
+        .id("nissan-arrangement-toggle")
+        .flex()
+        .justify_between()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(rgb(0x374151))
+        .on_click(cx.listener(|view, _, _, cx| view.toggle_nissan_options(cx)))
+        .child(view.nissan_arrangement.label())
+        .child(if view.nissan_options_expanded {
+            "v"
+        } else {
+            ">"
+        });
+    let mut controls = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_2()
+        .rounded_md()
+        .bg(rgb(0x273449))
+        .child(div().text_xs().child("Traction / wheels / flywheel shafts"))
+        .child(arrangement);
+    if view.nissan_options_expanded {
+        for option in NissanArrangement::ALL {
+            controls = controls.child(
+                div()
+                    .id(("nissan-arrangement-option", option as u32))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if option == view.nissan_arrangement {
+                        rgb(0x2563eb)
+                    } else {
+                        rgb(0x374151)
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_nissan_arrangement(option, cx);
+                    }))
+                    .child(option.label()),
+            );
+        }
+    }
+
+    controls = controls
+        .child(
+            div()
+                .text_xs()
+                .child("Hold W / Up to accelerate; hold S / Down / Space to brake."),
+        )
+        .child(vehicle_parameter_slider(
+            "Accelerator",
+            format!("{:.0}%", nissan.throttle * 100.0),
+            &view.vehicle_throttle_slider,
+            rgb(0x22c55e),
+        ))
+        .child(vehicle_parameter_slider(
+            "Brake",
+            format!("{:.0}%", nissan.brake * 100.0),
+            &view.vehicle_brake_slider,
+            rgb(0xef4444),
+        ))
+        .child(div().text_xs().child(format!(
+            "{:.1} km/h | traction {:.0} RPM | flywheel {:.0} RPM",
+            nissan.speed_m_s * 3.6,
+            nissan.traction_motor_rpm,
+            nissan.flywheel_motor_rpm
+        )))
+        .child(div().text_xs().child(format!(
+            "Battery {:+.0} kW | flywheel {:+.0} kW | acceleration {:.2} m/s2",
+            nissan.battery_power_w / 1_000.0,
+            -nissan.flywheel_motor_power_w / 1_000.0,
+            nissan.acceleration_m_s2
+        )))
+        .child(div().text_xs().child(format!(
+            "Distance {:.0} m | tire force {:.0} N",
+            nissan.distance_m, nissan.tire_force_n
+        )));
+    controls
+}
+
 fn vehicle_parameter_slider(
     label: &'static str,
     value: String,
@@ -2072,6 +2226,83 @@ fn vehicle_telemetry_hud(vehicle: RaceVehicle) -> impl IntoElement {
                     ),
                     vehicle.engine_rpm / vehicle.engine_redline_rpm,
                     rgb(0xfbbf24),
+                )),
+        )
+}
+
+fn nissan_telemetry_hud(nissan: NissanDrivetrain) -> impl IntoElement {
+    let battery_charge = (nissan.battery_energy_j / nissan.battery_capacity_j).clamp(0.0, 1.0);
+    let flywheel_charge = (nissan.flywheel_energy_j / nissan.flywheel_capacity_j).clamp(0.0, 1.0);
+    let battery_power_color = if nissan.battery_power_w >= 0.0 {
+        rgb(0xf97316)
+    } else {
+        rgb(0x22c55e)
+    };
+    let battery_power_label = if nissan.battery_power_w >= 0.0 {
+        format!("{:.0} kW discharge", nissan.battery_power_w / 1_000.0)
+    } else {
+        format!("{:.0} kW charge", -nissan.battery_power_w / 1_000.0)
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .w_full()
+        .p_2()
+        .bg(rgb(0x111827))
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(telemetry_card(
+                    "Battery charge",
+                    format!(
+                        "{:.0}% ({:.1} kWh)",
+                        battery_charge * 100.0,
+                        nissan.battery_energy_j / 3_600_000.0
+                    ),
+                    battery_charge,
+                    rgb(0x22c55e),
+                ))
+                .child(telemetry_card(
+                    "Battery power",
+                    battery_power_label,
+                    nissan.battery_power_w.abs() / 500_000.0,
+                    battery_power_color,
+                ))
+                .child(telemetry_card(
+                    "Flywheel energy",
+                    format!(
+                        "{:.0} kJ / {:.0} kJ",
+                        nissan.flywheel_energy_j / 1_000.0,
+                        nissan.flywheel_capacity_j / 1_000.0
+                    ),
+                    flywheel_charge,
+                    rgb(0xc084fc),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(telemetry_card(
+                    "Vehicle speed",
+                    format!("{:.0} km/h", nissan.speed_m_s * 3.6),
+                    nissan.speed_m_s.max(0.0) * 3.6 / 400.0,
+                    rgb(0x38bdf8),
+                ))
+                .child(telemetry_card(
+                    "Traction motor RPM",
+                    format!("{:.0}", nissan.traction_motor_rpm),
+                    nissan.traction_motor_rpm / 100_000.0,
+                    rgb(0xfbbf24),
+                ))
+                .child(telemetry_card(
+                    "Flywheel motor RPM",
+                    format!("{:.0}", nissan.flywheel_motor_rpm.abs()),
+                    nissan.flywheel_motor_rpm.abs() / 100_000.0,
+                    rgb(0xc084fc),
                 )),
         )
 }

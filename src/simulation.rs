@@ -5,7 +5,7 @@
 use std::f32::consts::PI;
 
 use crate::geometry::Point2;
-use crate::vehicle::{GearboxArrangement, RaceVehicle};
+use crate::vehicle::{GearboxArrangement, NissanArrangement, NissanDrivetrain, RaceVehicle};
 
 const REVOLUTIONS_TO_RADIANS: f32 = 2.0 * PI;
 const FIXED_STEP_SECONDS: f32 = 1.0 / 120.0;
@@ -60,6 +60,7 @@ pub(crate) enum DriveMode {
     Manual,
     Motors,
     Vehicle,
+    Nissan,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -554,6 +555,22 @@ impl GearMotion {
         let steps = self.take_fixed_steps(elapsed_seconds);
         for _ in 0..steps {
             vehicle.advance_one_step(gears, speeds, arrangement, FIXED_STEP_SECONDS);
+            self.advance_angles(*speeds);
+        }
+        steps > 0
+    }
+
+    pub(crate) fn advance_with_nissan(
+        &mut self,
+        gears: GearTeeth,
+        speeds: &mut ShaftSpeeds,
+        nissan: &mut NissanDrivetrain,
+        arrangement: NissanArrangement,
+        elapsed_seconds: f32,
+    ) -> bool {
+        let steps = self.take_fixed_steps(elapsed_seconds);
+        for _ in 0..steps {
+            nissan.advance_one_step(gears, speeds, arrangement, FIXED_STEP_SECONDS);
             self.advance_angles(*speeds);
         }
         steps > 0
