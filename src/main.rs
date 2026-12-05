@@ -17,7 +17,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(ui::SimulatorView::new),
+            |window, cx| cx.new(|cx| ui::SimulatorView::new(window, cx)),
         )
         .expect("failed to open the simulator window");
     });

@@ -4,8 +4,9 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext as _, Context, Entity, PathBuilder, Pixels, Point, Render, Rgba, ScrollHandle,
-    Subscription, Timer, Window, canvas, div, point, prelude::*, px, rgb,
+    AppContext as _, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, PathBuilder, Pixels,
+    Point, Render, Rgba, ScrollHandle, Subscription, Timer, Window, canvas, div, point, prelude::*,
+    px, rgb,
 };
 use wgpui_components::resizable::{h_resizable, resizable_panel};
 use wgpui_components::slider::{Slider, SliderEvent, SliderState, SliderValue};
@@ -52,6 +53,74 @@ enum VehicleParameter {
     EnergyCapacity,
 }
 
+#[derive(Clone, Copy)]
+enum VehicleControlKey {
+    AcceleratorW,
+    AcceleratorUp,
+    BrakeS,
+    BrakeDown,
+    BrakeSpace,
+}
+
+impl VehicleControlKey {
+    fn from_key(key: &str) -> Option<Self> {
+        match key.to_ascii_lowercase().as_str() {
+            "w" => Some(Self::AcceleratorW),
+            "up" => Some(Self::AcceleratorUp),
+            "s" => Some(Self::BrakeS),
+            "down" => Some(Self::BrakeDown),
+            "space" => Some(Self::BrakeSpace),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct VehicleKeyboardControls {
+    accelerator_w: bool,
+    accelerator_up: bool,
+    brake_s: bool,
+    brake_down: bool,
+    brake_space: bool,
+}
+
+impl VehicleKeyboardControls {
+    fn set_pressed(&mut self, key: VehicleControlKey, pressed: bool) -> bool {
+        let state = match key {
+            VehicleControlKey::AcceleratorW => &mut self.accelerator_w,
+            VehicleControlKey::AcceleratorUp => &mut self.accelerator_up,
+            VehicleControlKey::BrakeS => &mut self.brake_s,
+            VehicleControlKey::BrakeDown => &mut self.brake_down,
+            VehicleControlKey::BrakeSpace => &mut self.brake_space,
+        };
+        if *state == pressed {
+            return false;
+        }
+        *state = pressed;
+        true
+    }
+
+    fn control_values(&self) -> (f32, f32) {
+        let braking = self.brake_s || self.brake_down || self.brake_space;
+        let accelerating = self.accelerator_w || self.accelerator_up;
+        if braking {
+            (0.0, 1.0)
+        } else if accelerating {
+            (1.0, 0.0)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.accelerator_w
+            || self.accelerator_up
+            || self.brake_s
+            || self.brake_down
+            || self.brake_space
+    }
+}
+
 pub(crate) struct SimulatorView {
     gears: GearTeeth,
     motion: GearMotion,
@@ -60,6 +129,8 @@ pub(crate) struct SimulatorView {
     motors: MotorSystem,
     vehicle: RaceVehicle,
     gearbox_arrangement: GearboxArrangement,
+    focus_handle: FocusHandle,
+    vehicle_keyboard_controls: VehicleKeyboardControls,
     gearbox_options_expanded: bool,
     vehicle_setup_expanded: bool,
     drive_mode: DriveMode,
@@ -100,9 +171,11 @@ pub(crate) struct SimulatorView {
 }
 
 impl SimulatorView {
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let gears = GearTeeth::default();
         let motors = MotorSystem::default();
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         let mut view = Self {
             gears,
             motion: GearMotion::default(),
@@ -111,6 +184,8 @@ impl SimulatorView {
             motors,
             vehicle: RaceVehicle::default(),
             gearbox_arrangement: GearboxArrangement::default(),
+            focus_handle,
+            vehicle_keyboard_controls: VehicleKeyboardControls::default(),
             gearbox_options_expanded: false,
             vehicle_setup_expanded: false,
             drive_mode: DriveMode::Manual,
@@ -413,10 +488,17 @@ impl SimulatorView {
         view
     }
 
-    fn subscribe_to_sliders(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn subscribe_to_sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.subscriptions.is_empty() {
             return;
         }
+
+        self.subscriptions
+            .push(cx.observe_window_activation(window, |view, window, cx| {
+                if !window.is_window_active() {
+                    view.reset_vehicle_keyboard_controls(window, cx);
+                }
+            }));
 
         let sun_slider = self.sun_slider.clone();
         self.subscriptions.push(cx.subscribe_in(
@@ -634,12 +716,48 @@ impl SimulatorView {
     }
 
     fn set_drive_mode(&mut self, mode: DriveMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drive_mode == DriveMode::Vehicle && mode != DriveMode::Vehicle {
+            self.reset_vehicle_keyboard_controls(window, cx);
+        }
         self.drive_mode = mode;
         if mode == DriveMode::Manual {
             self.speeds = self.manual_speeds;
             self.sync_speed_slider_values(window, cx);
         }
         cx.notify();
+    }
+
+    fn handle_vehicle_control_key(
+        &mut self,
+        key: &str,
+        pressed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.drive_mode != DriveMode::Vehicle {
+            return false;
+        }
+        let Some(key) = VehicleControlKey::from_key(key) else {
+            return false;
+        };
+        if self.vehicle_keyboard_controls.set_pressed(key, pressed) {
+            (self.vehicle.throttle, self.vehicle.brake) =
+                self.vehicle_keyboard_controls.control_values();
+            self.sync_vehicle_slider_values(window, cx);
+            cx.notify();
+        }
+        true
+    }
+
+    fn reset_vehicle_keyboard_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_active = self.vehicle_keyboard_controls.is_active();
+        self.vehicle_keyboard_controls = VehicleKeyboardControls::default();
+        if was_active {
+            self.vehicle.throttle = 0.0;
+            self.vehicle.brake = 0.0;
+            self.sync_vehicle_slider_values(window, cx);
+            cx.notify();
+        }
     }
 
     fn set_motor_connection(&mut self, index: usize, shaft: DriveShaft, cx: &mut Context<Self>) {
@@ -1282,6 +1400,22 @@ impl Render for SimulatorView {
             );
 
         div()
+            .id("simulator-root")
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && view.handle_vehicle_control_key(&event.keystroke.key, true, window, cx)
+                {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
+            }))
+            .capture_key_up(cx.listener(|view, event: &KeyUpEvent, window, cx| {
+                if view.handle_vehicle_control_key(&event.keystroke.key, false, window, cx) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
+            }))
             .p_6()
             .bg(rgb(0x1f2937))
             .size_full()
@@ -1605,6 +1739,11 @@ fn vehicle_control_panel(
     }
 
     controls = controls
+        .child(
+            div()
+                .text_xs()
+                .child("Hold W / Up to accelerate; hold S / Down / Space to brake."),
+        )
         .child(vehicle_parameter_slider(
             "Accelerator",
             format!("{:.0}%", vehicle.throttle * 100.0),
@@ -2115,4 +2254,60 @@ fn carrier_arm(planet_center: Point2, width: f32) -> [Point2; 4] {
         Point2::new(end.x - perpendicular.x, end.y - perpendicular.y),
         Point2::new(start.x - perpendicular.x, start.y - perpendicular.y),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{VehicleControlKey, VehicleKeyboardControls};
+
+    #[test]
+    fn vehicle_keyboard_controls_hold_release_and_prioritize_braking() {
+        let mut controls = VehicleKeyboardControls::default();
+
+        assert!(controls.set_pressed(VehicleControlKey::AcceleratorW, true));
+        assert_eq!(controls.control_values(), (1.0, 0.0));
+
+        assert!(controls.set_pressed(VehicleControlKey::BrakeSpace, true));
+        assert_eq!(controls.control_values(), (0.0, 1.0));
+
+        assert!(controls.set_pressed(VehicleControlKey::BrakeSpace, false));
+        assert_eq!(controls.control_values(), (1.0, 0.0));
+
+        assert!(controls.set_pressed(VehicleControlKey::AcceleratorW, false));
+        assert_eq!(controls.control_values(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn vehicle_keyboard_alternative_keys_remain_pressed_independently() {
+        let mut controls = VehicleKeyboardControls::default();
+
+        assert!(controls.set_pressed(VehicleControlKey::AcceleratorW, true));
+        assert!(controls.set_pressed(VehicleControlKey::AcceleratorUp, true));
+        assert!(controls.set_pressed(VehicleControlKey::AcceleratorW, false));
+        assert_eq!(controls.control_values(), (1.0, 0.0));
+
+        assert!(controls.set_pressed(VehicleControlKey::AcceleratorUp, false));
+        assert_eq!(controls.control_values(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn vehicle_control_keys_match_gpui_key_names() {
+        assert!(matches!(
+            VehicleControlKey::from_key("W"),
+            Some(VehicleControlKey::AcceleratorW)
+        ));
+        assert!(matches!(
+            VehicleControlKey::from_key("up"),
+            Some(VehicleControlKey::AcceleratorUp)
+        ));
+        assert!(matches!(
+            VehicleControlKey::from_key("down"),
+            Some(VehicleControlKey::BrakeDown)
+        ));
+        assert!(matches!(
+            VehicleControlKey::from_key("space"),
+            Some(VehicleControlKey::BrakeSpace)
+        ));
+        assert!(VehicleControlKey::from_key("escape").is_none());
+    }
 }

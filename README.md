@@ -21,6 +21,8 @@ Motor mode has two permanent-magnet DC motor models. Each motor can be enabled, 
 
 Vehicle mode uses a separate simplified race-engine model with accelerator and brake controls. A shaft-layout dropdown assigns the engine, wheel output, and MG1 power-split generator to the three planetary members; a separate high-power DC MG2 drives the selected wheel-output shaft. MG2 uses the back-EMF/current/torque equations with vehicle-scale voltage and winding values, plus adjustable torque and power caps. The shared energy store supports MG2 assist and regeneration from MG1 and MG2. The vehicle model includes editable mass, wheel/tire grip, rolling resistance, aerodynamic drag and downforce. Engine torque, power, and redline are adjustable. Defaults are illustrative and X2014-inspired, not claimed Gran Turismo specifications. This is a longitudinal model; it does not simulate gear changes, cornering, suspension, detailed tire slip, or battery thermal/electrical behavior.
 
+In Vehicle mode, hold `W` or `Up Arrow` to accelerate and hold `S`, `Down Arrow`, or `Space` to brake. Braking takes priority when both pedals are held, and the pedals return to zero when the keys are released.
+
 ## License
 
 This project is licensed under GNU GPL version 3 only; see [COPYING](./COPYING). Copyright (C) 2026 MysticMalard. Third-party components retain their own licenses; see [THIRD_PARTY_NOTICES](./THIRD_PARTY_NOTICES).
