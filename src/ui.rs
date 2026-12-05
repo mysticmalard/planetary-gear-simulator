@@ -1332,72 +1332,67 @@ impl Render for SimulatorView {
             controls = controls.child(gear_controls);
         }
 
-        let scene = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .justify_center()
-            .items_center()
-            .child(
-                canvas(
-                    |_bounds, _window, _cx| {},
-                    move |bounds, _state, window, _cx| {
-                        let center = point(
-                            bounds.origin.x + bounds.size.width / 2.0,
-                            bounds.origin.y + bounds.size.height / 2.0,
-                        );
+        let gear_canvas = canvas(
+            |_bounds, _window, _cx| {},
+            move |bounds, _state, window, _cx| {
+                let center = point(
+                    bounds.origin.x + bounds.size.width / 2.0,
+                    bounds.origin.y + bounds.size.height / 2.0,
+                );
 
-                        let sun_angle = motion.sun_angle_rad.to_degrees() - 90.0;
-                        let ring_angle = motion.ring_angle_rad.to_degrees() - 90.0
-                            + gears.ring_phase_offset_degrees();
+                let sun_angle = motion.sun_angle_rad.to_degrees() - 90.0;
+                let ring_angle =
+                    motion.ring_angle_rad.to_degrees() - 90.0 + gears.ring_phase_offset_degrees();
 
-                        paint_ring(
-                            window,
-                            center,
-                            &ring_outer_outline,
-                            &ring_inner_outline,
-                            gears.ring,
-                            ring_angle,
-                        );
+                paint_ring(
+                    window,
+                    center,
+                    &ring_outer_outline,
+                    &ring_inner_outline,
+                    gears.ring,
+                    ring_angle,
+                );
 
-                        for planet in &planets {
-                            let arm = carrier_arm(planet.center, 8.0);
-                            paint_polygon(
-                                window,
-                                center,
-                                &arm,
-                                0.0,
-                                rgb(0xff8888),
-                                Point2::default(),
-                            );
-                            paint_circle(window, center, planet.center, 9.0, 0.0, rgb(0xff8888));
-                        }
+                for planet in &planets {
+                    let arm = carrier_arm(planet.center, 8.0);
+                    paint_polygon(window, center, &arm, 0.0, rgb(0xff8888), Point2::default());
+                    paint_circle(window, center, planet.center, 9.0, 0.0, rgb(0xff8888));
+                }
 
-                        paint_external_gear(
-                            window,
-                            center,
-                            Point2::default(),
-                            &sun_outline,
-                            gears.sun,
-                            sun_angle,
-                            rgb(0x44dddd),
-                        );
+                paint_external_gear(
+                    window,
+                    center,
+                    Point2::default(),
+                    &sun_outline,
+                    gears.sun,
+                    sun_angle,
+                    rgb(0x44dddd),
+                );
 
-                        for planet in &planets {
-                            paint_external_gear(
-                                window,
-                                center,
-                                planet.center,
-                                &planet_outline,
-                                gears.planet,
-                                planet.angle_deg,
-                                rgb(0xff00ff),
-                            );
-                        }
-                    },
-                )
-                .size_full(),
-            );
+                for planet in &planets {
+                    paint_external_gear(
+                        window,
+                        center,
+                        planet.center,
+                        &planet_outline,
+                        gears.planet,
+                        planet.angle_deg,
+                        rgb(0xff00ff),
+                    );
+                }
+            },
+        );
+        let mut scene = div().flex().flex_col().flex_1();
+        if self.drive_mode == DriveMode::Vehicle {
+            scene = scene
+                .child(gear_canvas.flex_1().w_full())
+                .child(vehicle_telemetry_hud(self.vehicle));
+        } else {
+            scene = scene
+                .justify_center()
+                .items_center()
+                .child(gear_canvas.size_full());
+        }
 
         div()
             .id("simulator-root")
@@ -2005,6 +2000,112 @@ fn motor_enabled_button(
             view.toggle_motor(motor_index, cx);
         }))
         .child(if enabled { "Enabled" } else { "Disabled" })
+}
+
+fn vehicle_telemetry_hud(vehicle: RaceVehicle) -> impl IntoElement {
+    let battery_charge = if vehicle.generator_energy_capacity_j > 0.0 {
+        (vehicle.generator_energy_j / vehicle.generator_energy_capacity_j).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let battery_power = vehicle.battery_power_w();
+    let battery_power_color = if battery_power >= 0.0 {
+        rgb(0xf97316)
+    } else {
+        rgb(0x22c55e)
+    };
+    let battery_power_label = if battery_power >= 0.0 {
+        format!("{:.0} kW discharge", battery_power / 1_000.0)
+    } else {
+        format!("{:.0} kW charge", -battery_power / 1_000.0)
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .w_full()
+        .p_2()
+        .bg(rgb(0x111827))
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(telemetry_card(
+                    "Battery charge",
+                    format!(
+                        "{:.0}%  ({:.2} MJ)",
+                        battery_charge * 100.0,
+                        vehicle.generator_energy_j / 1_000_000.0
+                    ),
+                    battery_charge,
+                    rgb(0x22c55e),
+                ))
+                .child(telemetry_card(
+                    "Battery power",
+                    battery_power_label,
+                    battery_power.abs() / 1_000_000.0,
+                    battery_power_color,
+                ))
+                .child(telemetry_card(
+                    "Flywheel energy (1 MJ scale)",
+                    format!("{:.0} kJ", vehicle.flywheel_energy_j / 1_000.0),
+                    vehicle.flywheel_energy_j / 1_000_000.0,
+                    rgb(0xc084fc),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(telemetry_card(
+                    "Vehicle speed",
+                    format!("{:.0} km/h", vehicle.speed_m_s * 3.6),
+                    vehicle.speed_m_s.max(0.0) * 3.6 / 400.0,
+                    rgb(0x38bdf8),
+                ))
+                .child(telemetry_card(
+                    "Engine RPM",
+                    format!(
+                        "{:.0} / {:.0}",
+                        vehicle.engine_rpm, vehicle.engine_redline_rpm
+                    ),
+                    vehicle.engine_rpm / vehicle.engine_redline_rpm,
+                    rgb(0xfbbf24),
+                )),
+        )
+}
+
+fn telemetry_card(
+    label: &'static str,
+    value: String,
+    fraction: f32,
+    color: Rgba,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .rounded_md()
+        .bg(rgb(0x273449))
+        .child(div().text_xs().child(label))
+        .child(div().text_sm().child(value))
+        .child(
+            div()
+                .w(px(90.0))
+                .h(px(5.0))
+                .rounded_sm()
+                .bg(rgb(0x111827))
+                .child(
+                    div()
+                        .w(px(90.0 * fraction.clamp(0.0, 1.0)))
+                        .h(px(5.0))
+                        .rounded_sm()
+                        .bg(color),
+                ),
+        )
 }
 
 fn motor_parameter_slider(

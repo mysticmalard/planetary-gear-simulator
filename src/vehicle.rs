@@ -99,6 +99,7 @@ pub(crate) struct RaceVehicle {
     pub engine_inertia_kg_m2: f32,
     pub wheel_inertia_kg_m2: f32,
     pub generator_inertia_kg_m2: f32,
+    pub flywheel_inertia_kg_m2: f32,
     pub traction_motor_inertia_kg_m2: f32,
     pub generator_max_torque_nm: f32,
     pub generator_max_power_w: f32,
@@ -110,6 +111,7 @@ pub(crate) struct RaceVehicle {
     pub generator_energy_capacity_j: f32,
     pub generator_energy_j: f32,
     pub generator_efficiency: f32,
+    pub flywheel_energy_j: f32,
     pub engine_rpm: f32,
     pub engine_torque_nm: f32,
     pub engine_power_w: f32,
@@ -140,6 +142,7 @@ impl Default for RaceVehicle {
             engine_inertia_kg_m2: 0.35,
             wheel_inertia_kg_m2: 2.2,
             generator_inertia_kg_m2: 0.08,
+            flywheel_inertia_kg_m2: 0.5,
             traction_motor_inertia_kg_m2: 0.12,
             generator_max_torque_nm: 300.0,
             generator_max_power_w: 250_000.0,
@@ -151,6 +154,7 @@ impl Default for RaceVehicle {
             generator_energy_capacity_j: 2_000_000.0,
             generator_energy_j: 1_000_000.0,
             generator_efficiency: 0.9,
+            flywheel_energy_j: 0.0,
             engine_rpm: 0.0,
             engine_torque_nm: 0.0,
             engine_power_w: 0.0,
@@ -209,6 +213,11 @@ impl RaceVehicle {
             &mut mass_matrix,
             generator_weights,
             self.generator_inertia_kg_m2,
+        );
+        add_inertia(
+            &mut mass_matrix,
+            generator_weights,
+            self.flywheel_inertia_kg_m2,
         );
         add_inertia(
             &mut mass_matrix,
@@ -393,6 +402,9 @@ impl RaceVehicle {
         self.speed_m_s = next_speed;
         self.acceleration_m_s2 = vehicle_acceleration;
         self.engine_rpm = shaft_speed_rad_s(*speeds, engine_shaft).abs() * 60.0 / TAU;
+        let flywheel_speed_rad_s = shaft_speed_rad_s(*speeds, generator_shaft);
+        self.flywheel_energy_j =
+            rotational_kinetic_energy(self.flywheel_inertia_kg_m2, flywheel_speed_rad_s);
         self.engine_torque_nm = engine_torque;
         self.engine_power_w = engine_torque * engine_speed;
         self.generator_torque_nm = generator_torque_limited;
@@ -454,6 +466,23 @@ impl RaceVehicle {
             -mechanical_energy_j * self.generator_efficiency
         }
     }
+
+    pub(crate) fn battery_power_w(&self) -> f32 {
+        self.battery_power_change(self.generator_power_w)
+            + self.battery_power_change(self.traction_motor_power_w)
+    }
+
+    fn battery_power_change(&self, mechanical_power_w: f32) -> f32 {
+        if mechanical_power_w >= 0.0 {
+            mechanical_power_w / self.generator_efficiency
+        } else {
+            mechanical_power_w * self.generator_efficiency
+        }
+    }
+}
+
+fn rotational_kinetic_energy(inertia_kg_m2: f32, angular_speed_rad_s: f32) -> f32 {
+    0.5 * inertia_kg_m2 * angular_speed_rad_s.powi(2)
 }
 
 fn shaft_speed_rad_s(speeds: ShaftSpeeds, shaft: DriveShaft) -> f32 {
@@ -702,5 +731,35 @@ mod tests {
 
         assert!(vehicle.traction_motor_power_w < 0.0);
         assert!(vehicle.generator_energy_j > energy_before_braking);
+    }
+
+    #[test]
+    fn flywheel_energy_tracks_the_mg1_shaft_rotational_energy() {
+        let gears = GearTeeth::default();
+        let arrangement = GearboxArrangement::SunEngineCarrierWheelsRingGenerator;
+        let mut vehicle = RaceVehicle::default();
+        let mut speeds = ShaftSpeeds::default();
+        speeds.ring_rps = 60.0 / TAU;
+
+        vehicle.advance_one_step(gears, &mut speeds, arrangement, 1.0 / 120.0);
+
+        let generator_speed_rad_s = speeds.ring_rps * TAU;
+        let expected_energy_j =
+            rotational_kinetic_energy(vehicle.flywheel_inertia_kg_m2, generator_speed_rad_s);
+        assert!((vehicle.flywheel_energy_j - expected_energy_j).abs() < 0.001);
+        assert!(vehicle.flywheel_energy_j > 0.0);
+    }
+
+    #[test]
+    fn battery_power_reports_discharge_positive_and_charging_negative() {
+        let mut vehicle = RaceVehicle::default();
+        vehicle.generator_power_w = 90_000.0;
+        vehicle.traction_motor_power_w = -50_000.0;
+
+        assert!((vehicle.battery_power_w() - 55_000.0).abs() < 0.001);
+
+        vehicle.generator_power_w = -90_000.0;
+        vehicle.traction_motor_power_w = 40_500.0;
+        assert!((vehicle.battery_power_w() - (-36_000.0)).abs() < 0.001);
     }
 }
