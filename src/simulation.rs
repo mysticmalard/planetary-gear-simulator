@@ -11,6 +11,7 @@ const FIXED_STEP_SECONDS: f32 = 1.0 / 120.0;
 const MAX_MOTOR_VOLTAGE_V: f32 = 12.0;
 const SPEED_CONTROLLER_BANDWIDTH_RAD_S: f32 = 30.0;
 const SPEED_CONTROLLER_DERIVATIVE_TIME_CONSTANT_SECONDS: f32 = 0.02;
+const STATIC_FRICTION_SPEED_EPSILON_RAD_S: f32 = 0.0001;
 const STEEL_DENSITY_KG_M3: f32 = 7_850.0;
 const GEAR_FACE_WIDTH_M: f32 = 0.01;
 const CARRIER_PLATE_WIDTH_M: f32 = 0.002;
@@ -144,6 +145,8 @@ pub(crate) struct DcMotor {
     pub winding_resistance_ohm: f32,
     pub motor_constant: f32,
     pub rotor_inertia_kg_m2: f32,
+    pub static_friction_torque_nm: f32,
+    pub kinetic_friction_torque_nm: f32,
     pub current_a: f32,
     pub torque_nm: f32,
     previous_speed_rad_s: Option<f32>,
@@ -175,7 +178,7 @@ impl DcMotor {
         let voltage = match self.control_mode {
             MotorControlMode::Voltage => self.voltage_v,
             MotorControlMode::TargetSpeed => {
-                // Feed-forward offsets back-EMF; PD correction damps speed error and acceleration.
+                // Feed-forward offsets back-EMF and running friction.
                 let speed_error = self.target_speed_rad_s - shaft_speed_rad_s;
                 let proportional_gain = self.motor_constant
                     + self.winding_resistance_ohm
@@ -189,7 +192,10 @@ impl DcMotor {
                     .map(|previous| (shaft_speed_rad_s - previous) / elapsed_seconds)
                     .unwrap_or(0.0);
                 self.previous_speed_rad_s = Some(shaft_speed_rad_s);
-                let feed_forward_voltage = self.motor_constant * self.target_speed_rad_s;
+                let feed_forward_voltage = self.motor_constant * self.target_speed_rad_s
+                    + self.winding_resistance_ohm * self.kinetic_friction_torque_nm
+                        / self.motor_constant
+                        * self.target_speed_rad_s.signum();
                 feed_forward_voltage + proportional_gain * speed_error
                     - derivative_gain * speed_derivative
             }
@@ -219,6 +225,8 @@ impl Default for DcMotor {
             winding_resistance_ohm: 2.0,
             motor_constant: 0.05,
             rotor_inertia_kg_m2: 0.0001,
+            static_friction_torque_nm: 0.02,
+            kinetic_friction_torque_nm: 0.01,
             current_a: 0.0,
             torque_nm: 0.0,
             previous_speed_rad_s: None,
@@ -248,6 +256,8 @@ impl MotorSystem {
     fn advance_one_step(&mut self, gears: GearTeeth, speeds: &mut ShaftSpeeds) {
         let shaft_speeds = speeds.angular_speeds();
         let mut shaft_torques = [0.0; 3];
+        let mut static_friction_limits = [0.0; 3];
+        let mut kinetic_friction_torques = [0.0; 3];
         for motor in &mut self.motors {
             let shaft_index = match motor.connection {
                 DriveShaft::Disconnected => None,
@@ -263,6 +273,8 @@ impl MotorSystem {
                 continue;
             };
 
+            static_friction_limits[shaft_index] += motor.static_friction_torque_nm;
+            kinetic_friction_torques[shaft_index] += motor.kinetic_friction_torque_nm;
             let voltage = motor.command_voltage(shaft_speeds[shaft_index], FIXED_STEP_SECONDS);
             let (current, torque) =
                 motor.electrical_output_at_voltage(voltage, shaft_speeds[shaft_index]);
@@ -324,19 +336,186 @@ impl MotorSystem {
             }
         }
 
+        let motor_shaft_torques = shaft_torques;
+        let mut static_friction_candidates = [false; 3];
+        for shaft_index in 0..3 {
+            if shaft_speeds[shaft_index].abs() <= STATIC_FRICTION_SPEED_EPSILON_RAD_S {
+                static_friction_candidates[shaft_index] = static_friction_limits[shaft_index] > 0.0;
+            } else {
+                shaft_torques[shaft_index] -=
+                    kinetic_friction_torques[shaft_index] * shaft_speeds[shaft_index].signum();
+            }
+        }
+
         let torque_0 = shaft_torques[0] + shaft_torques[1] * carrier_weights[0];
         let torque_1 = shaft_torques[2] + shaft_torques[1] * carrier_weights[1];
-        let determinant = mass_00 * mass_11 - mass_01.powi(2);
-        let acceleration_sun = (torque_0 * mass_11 - torque_1 * mass_01) / determinant;
-        let acceleration_ring = (torque_1 * mass_00 - torque_0 * mass_01) / determinant;
+        let ([acceleration_sun, acceleration_ring], statically_held) = solve_with_static_friction(
+            [mass_00, mass_01, mass_11],
+            [torque_0, torque_1],
+            &mut shaft_torques,
+            static_friction_limits,
+            carrier_weights,
+            static_friction_candidates,
+        );
 
         let mut updated = speeds.angular_speeds();
         updated[0] += acceleration_sun * FIXED_STEP_SECONDS;
         updated[2] += acceleration_ring * FIXED_STEP_SECONDS;
         updated[1] = (sun_teeth * updated[0] + ring_teeth * updated[2]) / total_teeth;
+
+        let mut locked_shafts = statically_held;
+        for shaft_index in 0..3 {
+            if !locked_shafts[shaft_index]
+                && static_friction_limits[shaft_index] > 0.0
+                && shaft_speeds[shaft_index].abs() > STATIC_FRICTION_SPEED_EPSILON_RAD_S
+                && shaft_speeds[shaft_index] * updated[shaft_index] <= 0.0
+                && motor_shaft_torques[shaft_index].abs() <= static_friction_limits[shaft_index]
+            {
+                locked_shafts[shaft_index] = true;
+            }
+        }
+        apply_static_friction_locks(gears, &mut updated, locked_shafts);
+        for motor in &mut self.motors {
+            let shaft_index = match motor.connection {
+                DriveShaft::Disconnected => None,
+                DriveShaft::Sun => Some(0),
+                DriveShaft::Carrier => Some(1),
+                DriveShaft::Ring => Some(2),
+            };
+            if shaft_index
+                .map(|index| locked_shafts[index])
+                .unwrap_or(false)
+            {
+                motor.previous_speed_rad_s = None;
+            }
+        }
+
         speeds.sun_rps = updated[0] / REVOLUTIONS_TO_RADIANS;
         speeds.carrier_rps = updated[1] / REVOLUTIONS_TO_RADIANS;
         speeds.ring_rps = updated[2] / REVOLUTIONS_TO_RADIANS;
+    }
+}
+
+fn solve_with_static_friction(
+    mass_matrix: [f32; 3],
+    mut generalized_torques: [f32; 2],
+    shaft_torques: &mut [f32; 3],
+    static_friction_limits: [f32; 3],
+    carrier_weights: [f32; 2],
+    mut candidates: [bool; 3],
+) -> ([f32; 2], [bool; 3]) {
+    let [mass_00, mass_01, mass_11] = mass_matrix;
+    let determinant = mass_00 * mass_11 - mass_01.powi(2);
+    let inverse_mass = [
+        [mass_11 / determinant, -mass_01 / determinant],
+        [-mass_01 / determinant, mass_00 / determinant],
+    ];
+
+    loop {
+        let free_acceleration = [
+            inverse_mass[0][0] * generalized_torques[0]
+                + inverse_mass[0][1] * generalized_torques[1],
+            inverse_mass[1][0] * generalized_torques[0]
+                + inverse_mass[1][1] * generalized_torques[1],
+        ];
+        let mut candidate_indices = [0; 2];
+        let mut candidate_count = 0;
+        for (index, candidate) in candidates.iter().enumerate() {
+            if *candidate && candidate_count < candidate_indices.len() {
+                candidate_indices[candidate_count] = index;
+                candidate_count += 1;
+            }
+        }
+
+        if candidate_count == 0 {
+            return (free_acceleration, candidates);
+        }
+
+        let shaft_weights = |index| match index {
+            0 => [1.0, 0.0],
+            1 => carrier_weights,
+            _ => [0.0, 1.0],
+        };
+        let inverse_mass_times = |weights: [f32; 2]| {
+            [
+                inverse_mass[0][0] * weights[0] + inverse_mass[0][1] * weights[1],
+                inverse_mass[1][0] * weights[0] + inverse_mass[1][1] * weights[1],
+            ]
+        };
+        let dot = |left: [f32; 2], right: [f32; 2]| left[0] * right[0] + left[1] * right[1];
+
+        let first_index = candidate_indices[0];
+        let first_weights = shaft_weights(first_index);
+        let first_inverse_mass = inverse_mass_times(first_weights);
+        let mut reactions = [0.0; 2];
+        let mut constrained_acceleration = free_acceleration;
+
+        if candidate_count == 1 {
+            reactions[0] =
+                -dot(first_weights, free_acceleration) / dot(first_weights, first_inverse_mass);
+            constrained_acceleration[0] += first_inverse_mass[0] * reactions[0];
+            constrained_acceleration[1] += first_inverse_mass[1] * reactions[0];
+        } else {
+            let second_index = candidate_indices[1];
+            let second_weights = shaft_weights(second_index);
+            let second_inverse_mass = inverse_mass_times(second_weights);
+            let matrix_00 = dot(first_weights, first_inverse_mass);
+            let matrix_01 = dot(first_weights, second_inverse_mass);
+            let matrix_11 = dot(second_weights, second_inverse_mass);
+            let rhs_0 = -dot(first_weights, free_acceleration);
+            let rhs_1 = -dot(second_weights, free_acceleration);
+            let constraint_determinant = matrix_00 * matrix_11 - matrix_01.powi(2);
+            reactions[0] = (rhs_0 * matrix_11 - matrix_01 * rhs_1) / constraint_determinant;
+            reactions[1] = (matrix_00 * rhs_1 - matrix_01 * rhs_0) / constraint_determinant;
+            constrained_acceleration[0] +=
+                first_inverse_mass[0] * reactions[0] + second_inverse_mass[0] * reactions[1];
+            constrained_acceleration[1] +=
+                first_inverse_mass[1] * reactions[0] + second_inverse_mass[1] * reactions[1];
+        }
+
+        let exceeded_candidate = (0..candidate_count).find(|candidate| {
+            reactions[*candidate].abs() > static_friction_limits[candidate_indices[*candidate]]
+        });
+        if let Some(candidate) = exceeded_candidate {
+            let index = candidate_indices[candidate];
+            let friction_torque = reactions[candidate].signum() * static_friction_limits[index];
+            let weights = shaft_weights(index);
+            shaft_torques[index] += friction_torque;
+            generalized_torques[0] += weights[0] * friction_torque;
+            generalized_torques[1] += weights[1] * friction_torque;
+            candidates[index] = false;
+        } else {
+            return (constrained_acceleration, candidates);
+        }
+    }
+}
+
+fn apply_static_friction_locks(
+    gears: GearTeeth,
+    shaft_speeds: &mut [f32; 3],
+    locked_shafts: [bool; 3],
+) {
+    let locked_count = locked_shafts.iter().filter(|locked| **locked).count();
+    if locked_count == 0 {
+        return;
+    }
+    if locked_count > 1 {
+        *shaft_speeds = [0.0; 3];
+        return;
+    }
+
+    let sun_teeth = f32::from(gears.sun);
+    let ring_teeth = f32::from(gears.ring);
+    let total_teeth = sun_teeth + ring_teeth;
+    if locked_shafts[0] {
+        shaft_speeds[0] = 0.0;
+        shaft_speeds[1] = ring_teeth * shaft_speeds[2] / total_teeth;
+    } else if locked_shafts[1] {
+        shaft_speeds[1] = 0.0;
+        shaft_speeds[2] = -sun_teeth * shaft_speeds[0] / ring_teeth;
+    } else {
+        shaft_speeds[2] = 0.0;
+        shaft_speeds[1] = sun_teeth * shaft_speeds[0] / total_teeth;
     }
 }
 
@@ -737,7 +916,7 @@ mod tests {
                 motors.motors[0].current_a
             );
             assert!(motors.motors[0].applied_voltage_v.abs() <= MAX_MOTOR_VOLTAGE_V);
-            assert!(motors.motors[0].current_a.abs() < 0.1);
+            assert!((motors.motors[0].current_a - 0.2 * target_speed_rad_s.signum()).abs() < 0.1);
             assert!(
                 (gears.sun as f32 * speeds.sun_rps + gears.ring as f32 * speeds.ring_rps
                     - (gears.sun + gears.ring) as f32 * speeds.carrier_rps)
@@ -854,6 +1033,82 @@ mod tests {
         assert!(speeds.sun_rps > 0.0);
         assert!(motion.sun_angle_rad > 0.0);
         assert!(motors.motors[0].current_a > 0.0);
+        assert!(
+            (gears.sun as f32 * speeds.sun_rps + gears.ring as f32 * speeds.ring_rps
+                - (gears.sun + gears.ring) as f32 * speeds.carrier_rps)
+                .abs()
+                < 0.001
+        );
+    }
+
+    #[test]
+    fn static_friction_holds_below_breakaway_torque() {
+        let gears = GearTeeth::default();
+        let mut speeds = ShaftSpeeds::default();
+        let mut motors = MotorSystem::default();
+        motors.motors[0].voltage_v = 0.5;
+        motors.motors[1].connection = DriveShaft::Disconnected;
+
+        for _ in 0..120 {
+            motors.advance_one_step(gears, &mut speeds);
+        }
+
+        assert!(speeds.sun_rps.abs() < 0.000001);
+        assert!(speeds.carrier_rps.abs() < 0.000001);
+        assert!(speeds.ring_rps.abs() < 0.000001);
+        assert!((motors.motors[0].torque_nm - 0.0125).abs() < 0.0001);
+    }
+
+    #[test]
+    fn motor_moves_when_torque_exceeds_static_friction() {
+        let gears = GearTeeth::default();
+        let mut speeds = ShaftSpeeds::default();
+        let mut motors = MotorSystem::default();
+        motors.motors[0].voltage_v = 2.0;
+        motors.motors[1].connection = DriveShaft::Disconnected;
+
+        motors.advance_one_step(gears, &mut speeds);
+
+        assert!(speeds.sun_rps > 0.0);
+        assert!(
+            (gears.sun as f32 * speeds.sun_rps + gears.ring as f32 * speeds.ring_rps
+                - (gears.sun + gears.ring) as f32 * speeds.carrier_rps)
+                .abs()
+                < 0.001
+        );
+    }
+
+    #[test]
+    fn target_speed_zero_settles_without_reversing() {
+        let gears = GearTeeth::default();
+        let mut motion = GearMotion::default();
+        let mut speeds = ShaftSpeeds::default();
+        let mut motors = MotorSystem::default();
+        motors.motors[0].control_mode = MotorControlMode::TargetSpeed;
+        motors.motors[0].target_speed_rad_s = 100.0;
+        motors.motors[1].connection = DriveShaft::Disconnected;
+
+        for _ in 0..120 * 5 {
+            motion.advance_with_motors(gears, &mut speeds, &mut motors, FIXED_STEP_SECONDS);
+        }
+        assert!(speeds.sun_rps > 0.0);
+
+        motors.motors[0].target_speed_rad_s = 0.0;
+        let mut minimum_speed = f32::INFINITY;
+        for _ in 0..120 * 10 {
+            motion.advance_with_motors(gears, &mut speeds, &mut motors, FIXED_STEP_SECONDS);
+            minimum_speed = minimum_speed.min(speeds.sun_rps);
+        }
+
+        assert!(
+            minimum_speed >= -0.0001,
+            "minimum speed was {minimum_speed}"
+        );
+        assert!(
+            speeds.sun_rps.abs() < 0.01,
+            "final speed was {}",
+            speeds.sun_rps
+        );
         assert!(
             (gears.sun as f32 * speeds.sun_rps + gears.ring as f32 * speeds.ring_rps
                 - (gears.sun + gears.ring) as f32 * speeds.carrier_rps)

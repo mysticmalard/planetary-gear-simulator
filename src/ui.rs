@@ -27,6 +27,8 @@ enum MotorParameter {
     TargetSpeed,
     Resistance,
     Constant,
+    StaticFriction,
+    KineticFriction,
 }
 
 pub(crate) struct SimulatorView {
@@ -51,6 +53,8 @@ pub(crate) struct SimulatorView {
     motor_target_speed_sliders: [Entity<SliderState>; 2],
     motor_resistance_sliders: [Entity<SliderState>; 2],
     motor_constant_sliders: [Entity<SliderState>; 2],
+    motor_static_friction_sliders: [Entity<SliderState>; 2],
+    motor_kinetic_friction_sliders: [Entity<SliderState>; 2],
     subscriptions: Vec<Subscription>,
 }
 
@@ -176,6 +180,38 @@ impl SimulatorView {
                         .default_value(0.05)
                 }),
             ],
+            motor_static_friction_sliders: [
+                cx.new(|_| {
+                    SliderState::new()
+                        .min(0.0)
+                        .max(0.1)
+                        .step(0.001)
+                        .default_value(0.02)
+                }),
+                cx.new(|_| {
+                    SliderState::new()
+                        .min(0.0)
+                        .max(0.1)
+                        .step(0.001)
+                        .default_value(0.02)
+                }),
+            ],
+            motor_kinetic_friction_sliders: [
+                cx.new(|_| {
+                    SliderState::new()
+                        .min(0.0)
+                        .max(0.1)
+                        .step(0.001)
+                        .default_value(0.01)
+                }),
+                cx.new(|_| {
+                    SliderState::new()
+                        .min(0.0)
+                        .max(0.1)
+                        .step(0.001)
+                        .default_value(0.01)
+                }),
+            ],
             subscriptions: Vec::new(),
         };
         view.manual_speeds
@@ -238,6 +274,14 @@ impl SimulatorView {
                 ),
                 (MotorParameter::Resistance, &self.motor_resistance_sliders),
                 (MotorParameter::Constant, &self.motor_constant_sliders),
+                (
+                    MotorParameter::StaticFriction,
+                    &self.motor_static_friction_sliders,
+                ),
+                (
+                    MotorParameter::KineticFriction,
+                    &self.motor_kinetic_friction_sliders,
+                ),
             ] {
                 let slider = sliders[index].clone();
                 self.subscriptions.push(cx.subscribe_in(
@@ -407,6 +451,16 @@ impl SimulatorView {
                 motor.winding_resistance_ohm = value.clamp(0.1, 10.0);
             }
             (MotorParameter::Constant, _) => motor.motor_constant = value.clamp(0.01, 0.2),
+            (MotorParameter::StaticFriction, _) => {
+                motor.static_friction_torque_nm = value.clamp(0.0, 0.1);
+                motor.kinetic_friction_torque_nm = motor
+                    .kinetic_friction_torque_nm
+                    .min(motor.static_friction_torque_nm);
+            }
+            (MotorParameter::KineticFriction, _) => {
+                motor.kinetic_friction_torque_nm =
+                    value.clamp(0.0, motor.static_friction_torque_nm);
+            }
             _ => return,
         }
         cx.notify();
@@ -478,6 +532,20 @@ impl SimulatorView {
                 &self.motor_target_speed_sliders[index],
                 target_speed.clamp(-12_000.0, 12_000.0),
                 10.0,
+                window,
+                cx,
+            );
+            sync_motor_slider_value(
+                &self.motor_static_friction_sliders[index],
+                motor.static_friction_torque_nm,
+                0.001,
+                window,
+                cx,
+            );
+            sync_motor_slider_value(
+                &self.motor_kinetic_friction_sliders[index],
+                motor.kinetic_friction_torque_nm,
+                0.001,
                 window,
                 cx,
             );
@@ -668,6 +736,8 @@ impl Render for SimulatorView {
                 shaft_speed_rpm(self.motors.motors[0].connection, self.speeds),
                 &self.motor_target_speed_sliders[0],
                 &self.motor_voltage_sliders[0],
+                &self.motor_static_friction_sliders[0],
+                &self.motor_kinetic_friction_sliders[0],
                 &self.motor_resistance_sliders[0],
                 &self.motor_constant_sliders[0],
                 cx,
@@ -679,6 +749,8 @@ impl Render for SimulatorView {
                 shaft_speed_rpm(self.motors.motors[1].connection, self.speeds),
                 &self.motor_target_speed_sliders[1],
                 &self.motor_voltage_sliders[1],
+                &self.motor_static_friction_sliders[1],
+                &self.motor_kinetic_friction_sliders[1],
                 &self.motor_resistance_sliders[1],
                 &self.motor_constant_sliders[1],
                 cx,
@@ -730,11 +802,9 @@ impl Render for SimulatorView {
             }
             DriveMode::Motors => {
                 controls = controls.child(div().text_sm().child("Drive motors"));
-                controls = controls.child(
-                    div()
-                        .text_xs()
-                        .child("DC motors with back-EMF; no inductance or external load."),
-                );
+                controls = controls.child(div().text_xs().child(
+                    "DC motors with back-EMF and shaft friction; no inductance or external load.",
+                ));
                 controls = controls.child(motor_controls);
             }
         }
@@ -920,6 +990,8 @@ fn motor_control_panel(
     speed_rpm: f32,
     target_speed_slider: &Entity<SliderState>,
     voltage_slider: &Entity<SliderState>,
+    static_friction_slider: &Entity<SliderState>,
+    kinetic_friction_slider: &Entity<SliderState>,
     resistance_slider: &Entity<SliderState>,
     constant_slider: &Entity<SliderState>,
     cx: &mut Context<SimulatorView>,
@@ -1053,6 +1125,22 @@ fn motor_control_panel(
             "Nm/A",
             constant_slider,
             rgb(0xf472b6),
+            false,
+        ))
+        .child(motor_parameter_slider(
+            "Breakaway friction",
+            motor.static_friction_torque_nm,
+            "Nm",
+            static_friction_slider,
+            rgb(0xa78bfa),
+            false,
+        ))
+        .child(motor_parameter_slider(
+            "Running friction",
+            motor.kinetic_friction_torque_nm,
+            "Nm",
+            kinetic_friction_slider,
+            rgb(0x818cf8),
             false,
         ))
         .child(div().text_xs().child(control_result))
