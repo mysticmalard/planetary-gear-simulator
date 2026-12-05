@@ -476,6 +476,17 @@ impl SimulatorView {
         cx.notify();
     }
 
+    fn reset_motor_target_speed(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.motors.motors[index].target_speed_rad_s = 0.0;
+        self.sync_motor_slider_values(window, cx);
+        cx.notify();
+    }
+
     fn sync_slider_values(&self, window: &mut Window, cx: &mut Context<Self>) {
         for (slider, value) in [
             (&self.sun_slider, self.gears.sun),
@@ -1076,7 +1087,7 @@ fn motor_control_panel(
         motor.current_a, motor.torque_nm
     );
 
-    div()
+    let mut panel = div()
         .flex()
         .flex_col()
         .gap_2()
@@ -1110,7 +1121,11 @@ fn motor_control_panel(
             target_speed_slider,
             rgb(0xfbbf24),
             target_speed_disabled,
-        ))
+        ));
+    if motor.control_mode == MotorControlMode::TargetSpeed {
+        panel = panel.child(motor_target_reset_button(index, cx));
+    }
+    panel
         .child(motor_parameter_slider(
             "Winding resistance",
             motor.winding_resistance_ohm,
@@ -1144,6 +1159,23 @@ fn motor_control_panel(
             false,
         ))
         .child(div().text_xs().child(control_result))
+}
+
+fn motor_target_reset_button(
+    motor_index: usize,
+    cx: &mut Context<SimulatorView>,
+) -> impl IntoElement {
+    div()
+        .id(("motor-target-reset", motor_index as u32))
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(rgb(0x374151))
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.reset_motor_target_speed(motor_index, window, cx);
+        }))
+        .child("Reset target to 0 RPM")
 }
 
 fn motor_control_mode_button(
