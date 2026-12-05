@@ -10,6 +10,7 @@ use crate::vehicle::{GearboxArrangement, NissanArrangement, NissanDrivetrain, Ra
 const REVOLUTIONS_TO_RADIANS: f32 = 2.0 * PI;
 const FIXED_STEP_SECONDS: f32 = 1.0 / 120.0;
 const VISUAL_ROTATION_SCALE: f32 = 1.0 / 600.0;
+const MAX_VISUAL_GEAR_RPM: f32 = 100.0;
 const MAX_MOTOR_VOLTAGE_V: f32 = 12.0;
 const SPEED_CONTROLLER_BANDWIDTH_RAD_S: f32 = 30.0;
 const SPEED_CONTROLLER_DERIVATIVE_TIME_CONSTANT_SECONDS: f32 = 0.02;
@@ -530,6 +531,9 @@ fn apply_static_friction_locks(
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct GearMotion {
+    previous_sun_angle_rad: f32,
+    previous_carrier_angle_rad: f32,
+    previous_ring_angle_rad: f32,
     pub sun_angle_rad: f32,
     pub carrier_angle_rad: f32,
     pub ring_angle_rad: f32,
@@ -537,10 +541,15 @@ pub(crate) struct GearMotion {
 }
 
 impl GearMotion {
-    pub(crate) fn advance(&mut self, speeds: ShaftSpeeds, elapsed_seconds: f32) -> bool {
+    pub(crate) fn advance(
+        &mut self,
+        gears: GearTeeth,
+        speeds: ShaftSpeeds,
+        elapsed_seconds: f32,
+    ) -> bool {
         let steps = self.take_fixed_steps(elapsed_seconds);
         for _ in 0..steps {
-            self.advance_angles(speeds);
+            self.advance_angles(gears, speeds);
         }
         steps > 0
     }
@@ -556,7 +565,7 @@ impl GearMotion {
         let steps = self.take_fixed_steps(elapsed_seconds);
         for _ in 0..steps {
             vehicle.advance_one_step(gears, speeds, arrangement, FIXED_STEP_SECONDS);
-            self.advance_angles(*speeds);
+            self.advance_angles(gears, *speeds);
         }
         steps > 0
     }
@@ -572,7 +581,7 @@ impl GearMotion {
         let steps = self.take_fixed_steps(elapsed_seconds);
         for _ in 0..steps {
             nissan.advance_one_step(gears, speeds, arrangement, FIXED_STEP_SECONDS);
-            self.advance_angles(*speeds);
+            self.advance_angles(gears, *speeds);
         }
         steps > 0
     }
@@ -587,7 +596,7 @@ impl GearMotion {
         let steps = self.take_fixed_steps(elapsed_seconds);
         for _ in 0..steps {
             motors.advance_one_step(gears, speeds);
-            self.advance_angles(*speeds);
+            self.advance_angles(gears, *speeds);
         }
         steps > 0
     }
@@ -606,12 +615,45 @@ impl GearMotion {
         steps
     }
 
-    fn advance_angles(&mut self, speeds: ShaftSpeeds) {
-        let step = FIXED_STEP_SECONDS * REVOLUTIONS_TO_RADIANS * VISUAL_ROTATION_SCALE;
+    fn advance_angles(&mut self, gears: GearTeeth, speeds: ShaftSpeeds) {
+        let step =
+            FIXED_STEP_SECONDS * REVOLUTIONS_TO_RADIANS * visual_rotation_scale(gears, speeds);
+        self.previous_sun_angle_rad = self.sun_angle_rad;
+        self.previous_carrier_angle_rad = self.carrier_angle_rad;
+        self.previous_ring_angle_rad = self.ring_angle_rad;
         self.sun_angle_rad += speeds.sun_rps * step;
         self.carrier_angle_rad += speeds.carrier_rps * step;
         self.ring_angle_rad += speeds.ring_rps * step;
     }
+
+    pub(crate) fn rendered_angles(self) -> [f32; 3] {
+        let interpolation = (self.accumulator_seconds / FIXED_STEP_SECONDS).clamp(0.0, 1.0);
+        [
+            self.previous_sun_angle_rad
+                + (self.sun_angle_rad - self.previous_sun_angle_rad) * interpolation,
+            self.previous_carrier_angle_rad
+                + (self.carrier_angle_rad - self.previous_carrier_angle_rad) * interpolation,
+            self.previous_ring_angle_rad
+                + (self.ring_angle_rad - self.previous_ring_angle_rad) * interpolation,
+        ]
+    }
+}
+
+fn visual_rotation_scale(gears: GearTeeth, speeds: ShaftSpeeds) -> f32 {
+    let planet_rps =
+        f32::from(gears.ring) / f32::from(gears.planet) * (speeds.ring_rps - speeds.carrier_rps);
+    let maximum_rps = speeds
+        .sun_rps
+        .abs()
+        .max(speeds.carrier_rps.abs())
+        .max(speeds.ring_rps.abs())
+        .max(planet_rps.abs());
+    if maximum_rps == 0.0 {
+        return VISUAL_ROTATION_SCALE;
+    }
+
+    let maximum_visual_rps = MAX_VISUAL_GEAR_RPM / 60.0;
+    VISUAL_ROTATION_SCALE.min(maximum_visual_rps / maximum_rps)
 }
 
 fn solid_disk_inertia(radius_m: f32, width_m: f32) -> f32 {
@@ -888,14 +930,15 @@ mod tests {
 
         let mut one_step = GearMotion::default();
         let mut two_half_steps = GearMotion::default();
-        assert!(one_step.advance(speeds, FIXED_STEP_SECONDS));
-        assert!(!two_half_steps.advance(speeds, FIXED_STEP_SECONDS / 2.0));
-        assert!(two_half_steps.advance(speeds, FIXED_STEP_SECONDS / 2.0));
+        assert!(one_step.advance(gears, speeds, FIXED_STEP_SECONDS));
+        assert!(!two_half_steps.advance(gears, speeds, FIXED_STEP_SECONDS / 2.0));
+        assert!(two_half_steps.advance(gears, speeds, FIXED_STEP_SECONDS / 2.0));
         assert!((one_step.sun_angle_rad - two_half_steps.sun_angle_rad).abs() < 0.000001);
     }
 
     #[test]
     fn gear_animation_renders_simulated_twelve_thousand_rpm_at_twenty_rpm() {
+        let gears = GearTeeth::default();
         let speeds = ShaftSpeeds {
             sun_rps: 200.0,
             carrier_rps: 100.0,
@@ -904,12 +947,61 @@ mod tests {
         let mut motion = GearMotion::default();
 
         for _ in 0..120 {
-            motion.advance(speeds, FIXED_STEP_SECONDS);
+            motion.advance(gears, speeds, FIXED_STEP_SECONDS);
         }
 
-        let rendered_sun_rpm = motion.sun_angle_rad * 60.0 / REVOLUTIONS_TO_RADIANS;
-        assert!((rendered_sun_rpm - 20.0).abs() < 0.001);
+        let simulated_sun_rpm = motion.sun_angle_rad * 60.0 / REVOLUTIONS_TO_RADIANS;
+        assert!((simulated_sun_rpm - 20.0).abs() < 0.001);
         assert_eq!(speeds.sun_rps, 200.0);
+    }
+
+    #[test]
+    fn adaptive_visual_speed_cap_limits_fastest_gear_to_one_hundred_rpm() {
+        let gears = GearTeeth::default();
+        let speeds = ShaftSpeeds {
+            sun_rps: 6_000.0,
+            carrier_rps: 2_000.0,
+            ring_rps: 0.0,
+        };
+        let mut motion = GearMotion::default();
+
+        for _ in 0..120 {
+            motion.advance(gears, speeds, FIXED_STEP_SECONDS);
+        }
+
+        let sun_rpm = motion.sun_angle_rad.abs() * 60.0 / REVOLUTIONS_TO_RADIANS;
+        let carrier_rpm = motion.carrier_angle_rad.abs() * 60.0 / REVOLUTIONS_TO_RADIANS;
+        let ring_rpm = motion.ring_angle_rad.abs() * 60.0 / REVOLUTIONS_TO_RADIANS;
+        let planet_rpm = (f32::from(gears.ring) / f32::from(gears.planet)
+            * (motion.ring_angle_rad - motion.carrier_angle_rad))
+            .abs()
+            * 60.0
+            / REVOLUTIONS_TO_RADIANS;
+
+        assert!(sun_rpm <= MAX_VISUAL_GEAR_RPM + 0.001);
+        assert!(carrier_rpm <= MAX_VISUAL_GEAR_RPM + 0.001);
+        assert!(ring_rpm <= MAX_VISUAL_GEAR_RPM + 0.001);
+        assert!((planet_rpm - MAX_VISUAL_GEAR_RPM).abs() < 0.001);
+    }
+
+    #[test]
+    fn rendered_angles_interpolate_between_fixed_simulation_steps() {
+        let gears = GearTeeth::default();
+        let speeds = ShaftSpeeds {
+            sun_rps: 200.0,
+            carrier_rps: 100.0,
+            ring_rps: 50.0,
+        };
+        let mut motion = GearMotion::default();
+
+        assert!(motion.advance(gears, speeds, FIXED_STEP_SECONDS));
+        assert!(!motion.advance(gears, speeds, FIXED_STEP_SECONDS / 2.0));
+        let [rendered_sun_angle, _, _] = motion.rendered_angles();
+        let expected_angle =
+            200.0 * FIXED_STEP_SECONDS * 0.5 * REVOLUTIONS_TO_RADIANS * VISUAL_ROTATION_SCALE;
+
+        assert!((rendered_sun_angle - expected_angle).abs() < 0.000001);
+        assert!(motion.sun_angle_rad > rendered_sun_angle);
     }
 
     #[test]

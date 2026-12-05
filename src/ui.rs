@@ -465,7 +465,9 @@ impl SimulatorView {
                 if this
                     .update(cx, |view, cx| {
                         let advanced = match view.drive_mode {
-                            DriveMode::Manual => view.motion.advance(view.speeds, elapsed),
+                            DriveMode::Manual => {
+                                view.motion.advance(view.gears, view.speeds, elapsed)
+                            }
                             DriveMode::Motors => view.motion.advance_with_motors(
                                 view.gears,
                                 &mut view.speeds,
@@ -1130,11 +1132,8 @@ impl Render for SimulatorView {
         let ring_outer_outline =
             geometry::circle_outline(geometry::pitch_radius(gears.ring) + RING_MARGIN, 128);
         let motion = self.motion;
-        let planets = gears.planet_poses_at(
-            motion.sun_angle_rad,
-            motion.ring_angle_rad,
-            motion.carrier_angle_rad,
-        );
+        let [sun_angle_rad, carrier_angle_rad, ring_angle_rad] = motion.rendered_angles();
+        let planets = gears.planet_poses_at(sun_angle_rad, ring_angle_rad, carrier_angle_rad);
 
         let gear_summary = format!(
             "{} sun / {} planet / {} ring teeth, {} planets",
@@ -1400,9 +1399,9 @@ impl Render for SimulatorView {
                     bounds.origin.y + bounds.size.height / 2.0,
                 );
 
-                let sun_angle = motion.sun_angle_rad.to_degrees() - 90.0;
+                let sun_angle = sun_angle_rad.to_degrees() - 90.0;
                 let ring_angle =
-                    motion.ring_angle_rad.to_degrees() - 90.0 + gears.ring_phase_offset_degrees();
+                    ring_angle_rad.to_degrees() - 90.0 + gears.ring_phase_offset_degrees();
 
                 paint_ring(
                     window,
