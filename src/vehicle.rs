@@ -9,6 +9,7 @@ const AIR_DENSITY_KG_M3: f32 = 1.225;
 const GRAVITY_M_S2: f32 = 9.81;
 const TIRE_LONGITUDINAL_STIFFNESS_N_PER_M_S: f32 = 8_000.0;
 const MAX_BRAKE_TORQUE_NM: f32 = 15_000.0;
+const NISSAN_FLYWHEEL_BACK_TORQUE_FRACTION: f32 = 0.05;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum GearboxArrangement {
@@ -716,7 +717,12 @@ impl NissanDrivetrain {
                 let flywheel_torque_limit = self
                     .flywheel_motor_max_torque_nm
                     .min(self.flywheel_motor_max_power_w / flywheel_speed.abs().max(1.0));
-                flywheel_torque = (flywheel_reaction_per_traction * traction_torque)
+                let back_torque = nissan_flywheel_back_torque(
+                    flywheel_speed,
+                    self.flywheel_motor_max_torque_nm,
+                    throttle,
+                );
+                flywheel_torque = (flywheel_reaction_per_traction * traction_torque + back_torque)
                     .clamp(-flywheel_torque_limit, flywheel_torque_limit);
             }
         } else if self.brake > 0.0 && traction_wheel_gain != 0.0 {
@@ -730,6 +736,20 @@ impl NissanDrivetrain {
             let regen_direction = -traction_wheel_gain.signum();
             if regen_direction * traction_speed < 0.0 {
                 traction_torque = regen_direction * torque_limit * self.brake;
+
+                let flywheel_regen_power = (250_000.0 - regen_power_limit).max(0.0) * self.brake;
+                let flywheel_brake_direction = -flywheel_wheel_gain.signum();
+                let flywheel_can_absorb = flywheel_brake_direction * flywheel_speed >= 0.0;
+                if flywheel_regen_power > 0.0 && flywheel_wheel_gain != 0.0 && flywheel_can_absorb {
+                    let flywheel_room_power =
+                        ((self.flywheel_capacity_j - self.flywheel_energy_j) / dt_seconds).max(0.0);
+                    let flywheel_torque_limit = self
+                        .flywheel_motor_max_torque_nm
+                        .min(self.flywheel_motor_max_power_w / flywheel_speed.abs().max(1.0))
+                        .min(flywheel_room_power / flywheel_speed.abs().max(1.0))
+                        .min(flywheel_regen_power / flywheel_speed.abs().max(1.0));
+                    flywheel_torque = flywheel_brake_direction * flywheel_torque_limit;
+                }
             }
         }
 
@@ -745,18 +765,9 @@ impl NissanDrivetrain {
         } else {
             0.0
         };
-        let brake_direction = if wheel_speed.abs() > 0.0001 {
-            wheel_speed.signum()
-        } else {
-            self.speed_m_s.signum()
-        };
-        let wheel_brake_torque =
-            -MAX_BRAKE_TORQUE_NM * self.brake * brake_direction * wheel_forward_sign;
         let road_load_force = drag_force + rolling_force;
         let generalized_torques_without_tire = [
-            traction_weights[0] * traction_torque
-                + flywheel_weights[0] * flywheel_torque
-                + wheel_brake_torque,
+            traction_weights[0] * traction_torque + flywheel_weights[0] * flywheel_torque,
             traction_weights[1] * traction_torque + flywheel_weights[1] * flywheel_torque,
         ];
         let free_acceleration = multiply(inverse_mass, generalized_torques_without_tire);
@@ -842,6 +853,21 @@ impl NissanDrivetrain {
         .min(self.flywheel_capacity_j);
         self.tire_force_n = tire_force;
     }
+}
+
+fn nissan_flywheel_back_torque(
+    flywheel_speed_rad_s: f32,
+    maximum_motor_torque_nm: f32,
+    throttle: f32,
+) -> f32 {
+    if flywheel_speed_rad_s == 0.0 {
+        return 0.0;
+    }
+
+    -flywheel_speed_rad_s.signum()
+        * maximum_motor_torque_nm
+        * NISSAN_FLYWHEEL_BACK_TORQUE_FRACTION
+        * throttle
 }
 
 fn rotational_kinetic_energy(inertia_kg_m2: f32, angular_speed_rad_s: f32) -> f32 {
@@ -1175,6 +1201,21 @@ mod tests {
     }
 
     #[test]
+    fn nissan_acceleration_back_torque_opposes_flywheel_rotation() {
+        let maximum_torque = NissanDrivetrain::default().flywheel_motor_max_torque_nm;
+        for flywheel_speed in [-100.0, 100.0] {
+            let back_torque = nissan_flywheel_back_torque(flywheel_speed, maximum_torque, 0.5);
+            assert!(back_torque * flywheel_speed < 0.0);
+            assert!(
+                (back_torque.abs() - maximum_torque * NISSAN_FLYWHEEL_BACK_TORQUE_FRACTION * 0.5)
+                    .abs()
+                    < 0.001
+            );
+        }
+        assert_eq!(nissan_flywheel_back_torque(0.0, maximum_torque, 1.0), 0.0);
+    }
+
+    #[test]
     fn nissan_deploys_available_flywheel_energy_before_battery_power() {
         let gears = GearTeeth::default();
         let arrangement = NissanArrangement::SunTractionCarrierWheelsRingFlywheel;
@@ -1215,8 +1256,6 @@ mod tests {
             - f32::from(gears.ring) * speeds.ring_rps)
             / f32::from(gears.sun);
         speeds.sun_rps = sun_rps;
-        let flywheel_before =
-            rotational_kinetic_energy(drivetrain.flywheel_inertia_kg_m2, speeds.ring_rps * TAU);
         let vehicle_speed_before = drivetrain.speed_m_s;
 
         drivetrain.advance_one_step(gears, &mut speeds, arrangement, 1.0 / 120.0);
@@ -1226,7 +1265,62 @@ mod tests {
         assert!(drivetrain.battery_energy_j <= drivetrain.battery_capacity_j);
         assert!(drivetrain.flywheel_energy_j <= drivetrain.flywheel_capacity_j);
         assert!(drivetrain.flywheel_energy_j >= 0.0);
+    }
+
+    #[test]
+    fn nissan_uses_flywheel_regeneration_when_battery_is_full() {
+        let gears = GearTeeth::default();
+        let arrangement = NissanArrangement::SunTractionCarrierWheelsRingFlywheel;
+        let mut drivetrain = NissanDrivetrain::default();
+        drivetrain.speed_m_s = 20.0;
+        drivetrain.battery_energy_j = drivetrain.battery_capacity_j;
+        drivetrain.brake = 1.0;
+        let mut speeds = ShaftSpeeds {
+            carrier_rps: drivetrain.speed_m_s / drivetrain.wheel_radius_m / TAU,
+            ring_rps: -100.0 / TAU,
+            ..ShaftSpeeds::default()
+        };
+        speeds.sun_rps = (f32::from(gears.sun + gears.ring) * speeds.carrier_rps
+            - f32::from(gears.ring) * speeds.ring_rps)
+            / f32::from(gears.sun);
+        drivetrain.flywheel_energy_j =
+            rotational_kinetic_energy(drivetrain.flywheel_inertia_kg_m2, speeds.ring_rps * TAU);
+        let flywheel_before = drivetrain.flywheel_energy_j;
+        let battery_before = drivetrain.battery_energy_j;
+
+        drivetrain.advance_one_step(gears, &mut speeds, arrangement, 1.0 / 120.0);
+
+        assert!(drivetrain.speed_m_s < 20.0);
+        assert_eq!(drivetrain.battery_energy_j, battery_before);
         assert!(drivetrain.flywheel_energy_j > flywheel_before);
+        assert!(drivetrain.flywheel_energy_j <= drivetrain.flywheel_capacity_j);
+    }
+
+    #[test]
+    fn nissan_has_no_powered_braking_when_battery_and_flywheel_are_full() {
+        let gears = GearTeeth::default();
+        let arrangement = NissanArrangement::SunTractionCarrierWheelsRingFlywheel;
+        let mut drivetrain = NissanDrivetrain::default();
+        drivetrain.speed_m_s = 20.0;
+        drivetrain.battery_energy_j = drivetrain.battery_capacity_j;
+        drivetrain.flywheel_energy_j = drivetrain.flywheel_capacity_j;
+        drivetrain.brake = 1.0;
+        let maximum_flywheel_speed =
+            (2.0 * drivetrain.flywheel_capacity_j / drivetrain.flywheel_inertia_kg_m2).sqrt();
+        let mut speeds = ShaftSpeeds {
+            carrier_rps: drivetrain.speed_m_s / drivetrain.wheel_radius_m / TAU,
+            ring_rps: -maximum_flywheel_speed / TAU,
+            ..ShaftSpeeds::default()
+        };
+        speeds.sun_rps = (f32::from(gears.sun + gears.ring) * speeds.carrier_rps
+            - f32::from(gears.ring) * speeds.ring_rps)
+            / f32::from(gears.sun);
+
+        drivetrain.advance_one_step(gears, &mut speeds, arrangement, 1.0 / 120.0);
+
+        assert_eq!(drivetrain.battery_power_w, 0.0);
+        assert_eq!(drivetrain.flywheel_motor_power_w, 0.0);
+        assert!(drivetrain.acceleration_m_s2 > -1.0);
     }
 
     #[test]
