@@ -9,6 +9,7 @@ use crate::vehicle::{GearboxArrangement, RaceVehicle};
 
 const REVOLUTIONS_TO_RADIANS: f32 = 2.0 * PI;
 const FIXED_STEP_SECONDS: f32 = 1.0 / 120.0;
+const VISUAL_ROTATION_SCALE: f32 = 1.0 / 600.0;
 const MAX_MOTOR_VOLTAGE_V: f32 = 12.0;
 const SPEED_CONTROLLER_BANDWIDTH_RAD_S: f32 = 30.0;
 const SPEED_CONTROLLER_DERIVATIVE_TIME_CONSTANT_SECONDS: f32 = 0.02;
@@ -589,7 +590,7 @@ impl GearMotion {
     }
 
     fn advance_angles(&mut self, speeds: ShaftSpeeds) {
-        let step = FIXED_STEP_SECONDS * REVOLUTIONS_TO_RADIANS;
+        let step = FIXED_STEP_SECONDS * REVOLUTIONS_TO_RADIANS * VISUAL_ROTATION_SCALE;
         self.sun_angle_rad += speeds.sun_rps * step;
         self.carrier_angle_rad += speeds.carrier_rps * step;
         self.ring_angle_rad += speeds.ring_rps * step;
@@ -874,6 +875,24 @@ mod tests {
         assert!(!two_half_steps.advance(speeds, FIXED_STEP_SECONDS / 2.0));
         assert!(two_half_steps.advance(speeds, FIXED_STEP_SECONDS / 2.0));
         assert!((one_step.sun_angle_rad - two_half_steps.sun_angle_rad).abs() < 0.000001);
+    }
+
+    #[test]
+    fn gear_animation_renders_simulated_twelve_thousand_rpm_at_twenty_rpm() {
+        let speeds = ShaftSpeeds {
+            sun_rps: 200.0,
+            carrier_rps: 100.0,
+            ring_rps: 50.0,
+        };
+        let mut motion = GearMotion::default();
+
+        for _ in 0..120 {
+            motion.advance(speeds, FIXED_STEP_SECONDS);
+        }
+
+        let rendered_sun_rpm = motion.sun_angle_rad * 60.0 / REVOLUTIONS_TO_RADIANS;
+        assert!((rendered_sun_rpm - 20.0).abs() < 0.001);
+        assert_eq!(speeds.sun_rps, 200.0);
     }
 
     #[test]
